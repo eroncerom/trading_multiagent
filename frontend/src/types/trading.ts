@@ -166,6 +166,46 @@ export interface HourlyConfirmationInfo {
   reason: string;
 }
 
+export interface DowTrendInfo {
+  trend_direction: "UPTREND" | "DOWNTREND" | "SIDEWAYS" | "UNKNOWN";
+  trend_label: string;
+  higher_highs: boolean;
+  higher_lows: boolean;
+  lower_highs: boolean;
+  lower_lows: boolean;
+  broke_last_swing_low: boolean;
+  broke_last_swing_high: boolean;
+  last_swing_high: number | null;
+  last_swing_low: number | null;
+  slope_20d_pct: number;
+  slope_60d_pct: number;
+  summary: string;
+}
+
+export interface SupportResistanceZone {
+  price: number;
+  touches: number;
+  polarity_flip?: boolean;
+  recency_bars_ago?: number;
+}
+
+export interface SupportResistanceInfo {
+  nearest_support: SupportResistanceZone | null;
+  nearest_resistance: SupportResistanceZone | null;
+  at_support_zone: boolean;
+  under_immediate_resistance: boolean;
+  dist_to_support_pct: number | null;
+  dist_to_resistance_pct: number | null;
+}
+
+export interface CandlestickAnalysisInfo {
+  bias: "BULLISH" | "BEARISH" | "NEUTRAL";
+  primary_pattern: string | null;
+  primary_label: string | null;
+  bullish_patterns?: { code: string; label: string }[];
+  bearish_patterns?: { code: string; label: string }[];
+}
+
 export interface TechnicalAnalysisInfo {
   status: "DONE" | "UNAVAILABLE";
   verdict: "APPROVE" | "WATCHLIST" | "REJECT";
@@ -174,6 +214,11 @@ export interface TechnicalAnalysisInfo {
   trend_ok: boolean;
   pattern_status: "CONFIRMED" | "FORMING" | "NONE";
   best_pattern?: ChartPatternInfo | null;
+  bearish_pattern?: ChartPatternInfo | null;
+  dow_trend?: DowTrendInfo | null;
+  support_resistance?: SupportResistanceInfo | null;
+  candlesticks_1d?: CandlestickAnalysisInfo | null;
+  candlesticks_1h?: CandlestickAnalysisInfo | null;
   hourly_confirmation?: HourlyConfirmationInfo;
   checks?: ExpertCriterion[];
   reasons?: string[];
@@ -181,10 +226,18 @@ export interface TechnicalAnalysisInfo {
 
 export interface DualGateInfo {
   passed: boolean;
-  status: "APPROVED" | "BLOCKED_BOTH" | "BLOCKED_FUNDAMENTAL" | "BLOCKED_TECHNICAL" | "WATCHLIST_TECHNICAL";
+  status:
+    | "APPROVED"
+    | "APPROVED_WITH_CAUTION"
+    | "APPROVED_TECH_FALLBACK"
+    | "BLOCKED_BOTH"
+    | "BLOCKED_FUNDAMENTAL"
+    | "BLOCKED_TECHNICAL"
+    | "WATCHLIST_TECHNICAL";
   fail_closed: boolean;
   fundamental_ok: boolean;
   fundamental_verdict: string;
+  hard_catalyst_risk?: boolean;
   technical_ok: boolean;
   technical_verdict: string;
   reason: string;
@@ -228,6 +281,7 @@ export interface MarketWatchItem {
 export interface AiAdvice {
   status: "DONE" | "PENDING" | "UNAVAILABLE";
   verdict?: "APPROVE" | "CAUTION" | "REJECT" | null;
+  hard_catalyst_risk?: boolean;
   confidence?: number;
   headline?: string;
   rationale?: string[];
@@ -355,6 +409,7 @@ export interface CandleResponse {
     order_sizing?: OpportunityItem["order_sizing"];
     financial_metrics?: OpportunityItem["financial_metrics"];
   };
+  technical_analysis?: TechnicalAnalysisInfo | null;
   generated_at?: string;
 }
 

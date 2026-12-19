@@ -89,35 +89,57 @@ def evaluate_bar_signals(
     df["candle_body"] = close - open_s
     df["candle_body_atr"] = np.where(df["atr_14"] > 0, df["candle_body"] / df["atr_14"], 0.0)
     df["upper_wick_ratio"] = (high - np.maximum(open_s, close)) / candle_range
-    df["recent_swing_high"] = high.shift(1).rolling(20, min_periods=5).max()
-    df["pullback_low"] = low.rolling(4, min_periods=1).min()
+    df["recent_swing_high"] = high.shift(1).rolling(126, min_periods=20).max()
+    df["pullback_low"] = low.rolling(5, min_periods=1).min()
     df["falling_knife"] = (df["ret_1d_pct"] <= -3.0) | (df["candle_body_atr"] <= -1.20)
 
-    # Regla 1 H4: Tendencia Alcista 1D
+    # Regla 1 H4: Tendencia Alcista 1D calibrada (soporta apoyos en SMA50 y recuperaciones sobre SMA200)
+    max_entry_drop = float(params.get("swing_max_entry_drop_pct", -2.2))
+    sma50_slope_5d = ((df["sma_50"] - df["sma_50"].shift(5)) / df["sma_50"].shift(5).replace(0.0, np.nan)) * 100.0
     rule1_trend = (
         (close > df["sma_200"])
-        & (df["ema_20"] > df["sma_50"])
-        & (df["ret_1d_pct"] > -3.0)
+        & (close >= df["sma_50"] * 0.97)
+        & (df["ema_20"] >= df["sma_50"] * 0.985)
+        & (sma50_slope_5d.fillna(0.0) >= -0.45)
+        & (df["ret_1d_pct"] > max_entry_drop)
+        & (~df["falling_knife"])
     )
 
-    # Regla 2 H4: Pullback Profundo PB10
-    rsi2_max = float(params.get("rsi2_pullback_max", 10.0))
-    rsi5_max = float(params.get("rsi5_pullback_max", 25.0))
-    rule2_pb10 = (df["rsi_2"] <= rsi2_max) | (df["rsi_5"] <= rsi5_max)
+    # Regla 2: Arquetipo 1 (Pullback Profundo) o Arquetipo 2 (Pullback a Zona de Valor EMA20)
+    rsi2_max = float(params.get("rsi2_pullback_max", 15.0))
+    rsi5_max = float(params.get("rsi5_pullback_max", 30.0))
+    rule2_deep = (df["rsi_2"] <= rsi2_max) | (df["rsi_5"] <= rsi5_max)
+    recent_3d_low = low.rolling(3, min_periods=1).min()
+    rule2_ema20_val = (
+        bool(params.get("enable_ema20_value_pullback", True))
+        & (df["ema_20"] >= df["sma_50"])
+        & (df["ema20_slope_5d"].fillna(0.0) >= -0.25)
+        & (recent_3d_low <= (df["ema_20"] + 0.75 * df["atr_14"]))
+        & (recent_3d_low >= (df["sma_50"] * 0.975))
+        & (close >= (df["ema_20"] * 0.988))
+        & (df["rsi_2"] <= 38.0)
+        & (df["rsi_14"] <= 65.0)
+    )
+    rule2_pb = rule2_deep | rule2_ema20_val
 
-    # Regla 3 H4 (Proxy diaria de giro comprador)
-    rule3_turn = (close > open_s) & (close > high.shift(1))
+    # Regla 3 (Proxy diaria de giro comprador o persistencia de ruptura sobre vela previa)
+    prev_break = (close.shift(1) > open_s.shift(1)) & (close.shift(1) > high.shift(2)) & (close >= open_s.shift(1))
+    rule3_turn = ((close > open_s) & (close > high.shift(1))) | (prev_break & (close >= open_s * 0.997))
 
-    df["signal_buy"] = rule1_trend & rule2_pb10 & rule3_turn
-    df["setup_archetype"] = np.where(df["signal_buy"], "SWING_PULLBACK_H4", "NONE")
-    df["pred_edge"] = (100.0 - df["rsi_2"]).clip(75.0, 99.0)
+    df["signal_buy"] = rule1_trend & rule2_pb & rule3_turn
+    df["setup_archetype"] = np.where(
+        df["signal_buy"],
+        np.where(rule2_deep, "SWING_PULLBACK_H4", "EMA20_VALUE_PULLBACK"),
+        "NONE",
+    )
+    df["pred_edge"] = (100.0 - df["rsi_2"].clip(0.0, 35.0) * 0.7).clip(75.0, 99.0)
     return df
 
 
 def run_full_auto_backtest(
     initial_capital: float = 5000.0,
-    max_risk_pct: float = 0.0065,
-    atr_sl_mult: float = 1.8,
+    max_risk_pct: float = 0.01,
+    atr_sl_mult: float = 1.5,
     tp_rr: float = 2.0,
     commission_per_order: float = 1.0,
     max_concurrent_positions: int = 6,
@@ -184,7 +206,11 @@ def run_full_auto_backtest(
     equity_curve: list[dict[str, Any]] = []
     circuit_breaker_triggered = False
 
-    be_trigger_r = float(params.get("breakeven_trigger_r", 1.20))
+    stage1_tp_pct = float(params.get("tp_progress_stage1_be_pct", 0.50))
+    stage2_tp_pct = float(params.get("tp_progress_stage2_trail_pct", 0.70))
+    stage3_tp_pct = float(params.get("tp_progress_stage3_lock_pct", 0.85))
+    stage2_lock_pct = float(params.get("trailing_stage2_lock_mfe_pct", 0.50))
+    stage3_lock_pct = float(params.get("trailing_stage3_lock_mfe_pct", 0.75))
     be_cushion_usd = float(params.get("breakeven_net_cushion_usd", 3.0))
     rsi2_exit_thresh = float(params.get("rsi2_exit_overbought", 75.0))
     swing_min_net_usd = float(params.get("swing_rsi2_min_net_profit_usd", 4.0))
@@ -235,10 +261,17 @@ def run_full_auto_backtest(
                 exit_price = tp
                 exit_reason = "TAKE_PROFIT_HIT"
             else:
-                peak_r = mfe_ps / risk_dist if risk_dist > 0 else 0.0
-                if peak_r >= be_trigger_r:
+                tp_dist = max(0.01, tp - entry_p)
+                tp_prog = mfe_ps / tp_dist
+                be_plus = round(entry_p + (((commission_per_order * 2.0) + be_cushion_usd) / max(1, shares)), 2)
+                if tp_prog >= stage3_tp_pct:
+                    pos["stage"] = max(pos["stage"], 3)
+                    pos["stop_loss"] = max(pos["stop_loss"], round(max(be_plus, entry_p + stage3_lock_pct * mfe_ps), 2))
+                elif tp_prog >= stage2_tp_pct:
+                    pos["stage"] = max(pos["stage"], 2)
+                    pos["stop_loss"] = max(pos["stop_loss"], round(max(be_plus, entry_p + stage2_lock_pct * mfe_ps), 2))
+                elif tp_prog >= stage1_tp_pct:
                     pos["stage"] = max(pos["stage"], 1)
-                    be_plus = round(entry_p + (((commission_per_order * 2.0) + be_cushion_usd) / max(1, shares)), 2)
                     pos["stop_loss"] = max(pos["stop_loss"], be_plus)
 
                 net_close_pnl = ((close_p - entry_p) * shares) - (commission_per_order * 2.0)

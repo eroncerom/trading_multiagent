@@ -157,14 +157,24 @@ class TriggerExecutionAgent:
         atr_15m: Optional[float] = None,
         pullback_low: Optional[float] = None,
     ) -> dict[str, float]:
-        """Calcula los niveles OCO estructurales H4 (SL = 1.8x ATR_1D, TP = 2.0R, BE+ = +1.20R)."""
+        """
+        Calcula los niveles OCO estructurales Swing:
+        - SL base = 1.5x ATR_1D (acotado entre min_sl_price_pct y max_sl_price_pct).
+        - Si hay resistencia (recent_swing_high) antes del +2.0R, RECORTA el Take Profit bajo la resistencia
+          y ciñe proporcionalmente el Stop Loss (hasta el suelo técnico anti-ruido de 0.85x ATR_1D) para mantener
+          el ratio 2:1 (o >= 1.80:1) y no entrar jamás 1:1.
+        - Escalones del Guardián: 50% TP (Breakeven+), 70% TP (Trailing 50% MFE), 85% TP (Escudo Casi-TP 75% MFE).
+        """
         use_daily_atr = bool(strategy_params.get("use_daily_atr_for_sl", True))
+        atr_1d_ref = float(atr_14) if (atr_14 is not None and atr_14 > 0) else (entry_price * 0.02)
+        min_pct_risk = entry_price * float(strategy_params.get("min_sl_price_pct", 0.008))
+        max_pct_risk = entry_price * float(strategy_params.get("max_sl_price_pct", 0.06))
+
         if use_daily_atr:
-            atr_ref = float(atr_14) if (atr_14 is not None and atr_14 > 0) else (entry_price * 0.02)
-            sl_mult = float(strategy_params.get("atr_stop_loss_multiplier", 1.80))
+            atr_ref = atr_1d_ref
+            # Tope defensivo en 1.65x ATR para impedir que configuraciones degradadas ensanchen el SL a 2.2x ATR
+            sl_mult = min(1.65, float(strategy_params.get("atr_stop_loss_multiplier", 1.50)))
             raw_risk = sl_mult * atr_ref
-            min_pct_risk = entry_price * float(strategy_params.get("min_sl_price_pct", 0.008))
-            max_pct_risk = entry_price * float(strategy_params.get("max_sl_price_pct", 0.08))
             risk_per_share = round(max(min_pct_risk, min(max_pct_risk, raw_risk)), 2)
         else:
             atr_ref = float(atr_15m) if (atr_15m is not None and atr_15m > 0) else float(atr_14)
@@ -179,9 +189,9 @@ class TriggerExecutionAgent:
             else:
                 raw_risk = sl_mult * atr_ref
             atr_clamped_risk = max(min_atr_risk, min(max_atr_risk, raw_risk))
-            min_pct_risk = entry_price * float(strategy_params.get("intraday_sl_min_price_pct", 0.003))
-            max_pct_risk = entry_price * float(strategy_params.get("intraday_sl_max_price_pct", 0.018))
-            risk_per_share = round(max(min_pct_risk, min(max_pct_risk, atr_clamped_risk)), 2)
+            intra_min_pct = entry_price * float(strategy_params.get("intraday_sl_min_price_pct", 0.003))
+            intra_max_pct = entry_price * float(strategy_params.get("intraday_sl_max_price_pct", 0.018))
+            risk_per_share = round(max(intra_min_pct, min(intra_max_pct, atr_clamped_risk)), 2)
 
         if risk_per_share <= 0:
             risk_per_share = round(max(0.05, entry_price * 0.008), 2)
@@ -194,35 +204,53 @@ class TriggerExecutionAgent:
         base_tp = round(entry_price + (risk_per_share * rr_ratio), 2)
         take_profit_price = min(base_tp, max_allowed_tp)
 
-        if bool(strategy_params.get("cap_tp_at_swing_high_in_uptrend", False)):
+        tp_trimmed_by_resistance = False
+        if bool(strategy_params.get("cap_tp_at_swing_high_in_uptrend", True)):
             if recent_swing_high and recent_swing_high > entry_price:
-                structural_ceiling = round(float(recent_swing_high) * 0.996, 2)
-                if structural_ceiling > entry_price:
-                    take_profit_price = min(take_profit_price, structural_ceiling)
+                tp_buffer_atr = float(strategy_params.get("swing_tp_resistance_buffer_atr", 0.20))
+                structural_ceiling = round(float(recent_swing_high) - (tp_buffer_atr * atr_1d_ref), 2)
+                if structural_ceiling > entry_price and structural_ceiling < take_profit_price:
+                    take_profit_price = structural_ceiling
+                    tp_trimmed_by_resistance = True
 
-        be_trigger_r = float(strategy_params.get("breakeven_trigger_r", 1.20))
+        # Si se recortó el TP por resistencia cercana, ajustar proporcionalmente el SL para conservar el 2:1
+        # hasta un suelo técnico mínimo anti-ruido (0.85x ATR_1D), evitando degradar la operación a 1:1.
+        if tp_trimmed_by_resistance and use_daily_atr and rr_ratio > 0:
+            trimmed_reward = max(0.01, take_profit_price - entry_price)
+            proportional_risk = round(trimmed_reward / rr_ratio, 2)
+            min_atr_floor = float(strategy_params.get("min_sl_atr_multiplier", 0.85)) * atr_1d_ref
+            safe_min_risk = round(max(min_pct_risk, min_atr_floor), 2)
+            if proportional_risk < risk_per_share:
+                risk_per_share = round(max(safe_min_risk, proportional_risk), 2)
+                stop_loss_price = round(entry_price - risk_per_share, 2)
+
+        tp_distance = max(0.01, take_profit_price - entry_price)
+        stage1_pct = float(strategy_params.get("tp_progress_stage1_be_pct", 0.50))
+        stage2_pct = float(strategy_params.get("tp_progress_stage2_trail_pct", 0.70))
+        stage3_pct = float(strategy_params.get("tp_progress_stage3_lock_pct", 0.85))
+        stage2_lock = float(strategy_params.get("trailing_stage2_lock_mfe_pct", 0.50))
+        stage3_lock = float(strategy_params.get("trailing_stage3_lock_mfe_pct", 0.75))
         be_lock_r = float(strategy_params.get("breakeven_lock_r", 0.15))
-        trail_trigger_r = float(
-            strategy_params.get("trailing_stage1_trigger_r", strategy_params.get("trailing_ratchet_trigger_r", 1.50))
-        )
-        trail_lock_r = float(
-            strategy_params.get("trailing_stage1_lock_mfe_pct", strategy_params.get("trailing_ratchet_lock_r", 0.60))
-        )
 
-        breakeven_trigger_price = round(entry_price + (risk_per_share * be_trigger_r), 2)
+        breakeven_trigger_price = round(entry_price + (tp_distance * stage1_pct), 2)
         breakeven_lock_price = round(entry_price + (risk_per_share * be_lock_r), 2)
-        trailing_trigger_price = round(entry_price + (risk_per_share * trail_trigger_r), 2)
-        trailing_lock_price = round(entry_price + (risk_per_share * trail_lock_r), 2)
+        trailing_trigger_price = round(entry_price + (tp_distance * stage2_pct), 2)
+        trailing_lock_price = round(entry_price + (tp_distance * stage2_pct * stage2_lock), 2)
+        near_tp_trigger_price = round(entry_price + (tp_distance * stage3_pct), 2)
+        near_tp_lock_price = round(entry_price + (tp_distance * stage3_pct * stage3_lock), 2)
 
         return {
             "entry_price": round(entry_price, 2),
             "risk_per_share": risk_per_share,
             "stop_loss_price": stop_loss_price,
             "take_profit_price": take_profit_price,
+            "tp_trimmed_by_resistance": tp_trimmed_by_resistance,
             "breakeven_trigger_price": breakeven_trigger_price,
             "breakeven_lock_price": breakeven_lock_price,
             "trailing_trigger_price": trailing_trigger_price,
             "trailing_lock_price": trailing_lock_price,
+            "near_tp_trigger_price": near_tp_trigger_price,
+            "near_tp_lock_price": near_tp_lock_price,
             "reward_risk_ratio": round((take_profit_price - entry_price) / max(0.01, risk_per_share), 2),
             "recent_swing_high": recent_swing_high,
         }
@@ -237,8 +265,8 @@ class TriggerExecutionAgent:
         commission_per_order: Optional[float] = None,
         max_comm_ratio: Optional[float] = None,
     ) -> dict[str, Any]:
-        """Dimensiona acciones por riesgo de cartera H4 (0.65%), tope 20%, comisiones ($1/orden) y beneficio neto mínimo."""
-        risk_pct = float(strategy_params.get("max_portfolio_risk_per_trade_pct", 0.0065))
+        """Dimensiona acciones por riesgo de cartera (1.0%), tope 25%, comisiones ($1/orden) y beneficio neto mínimo."""
+        risk_pct = float(strategy_params.get("max_portfolio_risk_per_trade_pct", 0.01))
         eff_comm = float(
             commission_per_order if commission_per_order is not None else strategy_params.get("commission_per_order", 1.0)
         )
@@ -248,7 +276,7 @@ class TriggerExecutionAgent:
         min_net_profit_usd = float(strategy_params.get("min_net_profit_usd", 4.0))
 
         if not strategy_params.get("use_adaptive_allocation_cap", False):
-            max_alloc_pct = float(strategy_params.get("max_position_allocation_pct", 0.20))
+            max_alloc_pct = float(strategy_params.get("max_position_allocation_pct", 0.25))
             tier_label = f"FIXED_CAP ({round(max_alloc_pct * 100, 1)}%)"
         elif portfolio_value <= 2000.0:
             max_alloc_pct, tier_label = 0.40, "ADAPTIVE_STARTER_1K_2K (40%)"
@@ -272,7 +300,9 @@ class TriggerExecutionAgent:
 
         reward_per_share = take_profit_price - entry_price
         achieved_rr = (reward_per_share / risk_per_share) if risk_per_share > 0 else 0.0
-        min_rr_threshold = float(strategy_params.get("min_reward_risk_ratio", 1.80))
+        # Regla estricta: prohibido entrar 1:1; exigimos 2:1 o muy cerca (>= 1.80R bruto y >= 1.50R neto tras costes)
+        min_rr_threshold = max(1.80, float(strategy_params.get("min_reward_risk_ratio", 1.80)))
+        min_net_rr_threshold = float(strategy_params.get("min_net_reward_risk_ratio", 1.50))
 
         gross_profit = reward_per_share * final_shares
         net_profit = gross_profit - round_trip_comm
@@ -286,6 +316,7 @@ class TriggerExecutionAgent:
             (final_shares > 0)
             and (comm_ratio <= eff_max_comm_ratio)
             and (achieved_rr >= min_rr_threshold)
+            and (net_rr >= min_net_rr_threshold)
             and (net_profit >= min_required_net)
         )
         reject_reason = None
@@ -294,7 +325,12 @@ class TriggerExecutionAgent:
         elif achieved_rr < min_rr_threshold:
             reject_reason = (
                 f"Techo estructural demasiado cercano (${take_profit_price:.2f}): "
-                f"Ratio R:R bruto {achieved_rr:.2f}R (< {min_rr_threshold:.2f}R mínimo)."
+                f"Ratio R:R bruto {achieved_rr:.2f}R (< {min_rr_threshold:.2f}R mínimo exigible cercano a 2:1)."
+            )
+        elif net_rr < min_net_rr_threshold:
+            reject_reason = (
+                f"Ratio R:R neto tras comisiones insuficiente ({net_rr:.2f}:1 < {min_net_rr_threshold:.2f}:1 mínimo; "
+                f"prohibido entrar cerca de 1:1)."
             )
         elif net_profit < min_required_net:
             reject_reason = (
@@ -344,7 +380,7 @@ class TriggerExecutionAgent:
         atr_15m = raw_signal.get("atr_15m")
         atr = float(raw_signal.get("atr_14") or (entry * 0.01))
         pullback_low = raw_signal.get("pullback_low")
-        recent_swing_high = raw_signal.get("intraday_swing_high") or raw_signal.get("recent_swing_high")
+        recent_swing_high = raw_signal.get("recent_swing_high")
 
         brackets = self.calculate_bracket_levels(
             entry,
@@ -371,6 +407,9 @@ class TriggerExecutionAgent:
             "breakeven_lock_price": brackets["breakeven_lock_price"],
             "trailing_trigger_price": brackets["trailing_trigger_price"],
             "trailing_lock_price": brackets["trailing_lock_price"],
+            "near_tp_trigger_price": brackets["near_tp_trigger_price"],
+            "near_tp_lock_price": brackets["near_tp_lock_price"],
+            "tp_trimmed_by_resistance": brackets["tp_trimmed_by_resistance"],
             "risk_per_share": brackets["risk_per_share"],
             "reward_risk_ratio": brackets["reward_risk_ratio"],
             "order_sizing": sizing,

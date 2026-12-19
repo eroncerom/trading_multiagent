@@ -22,30 +22,35 @@ GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{mode
 VALID_VERDICTS = ("APPROVE", "CAUTION", "REJECT")
 
 SYSTEM_PROMPT = (
-    "Eres el Subagente #3 del Comité de Admisión (Especialista en Empresa, Catalizadores y Riesgo). "
-    "Evalúas entradas largas filtradas por el motor 'Los 3 Trucos' (Marea Diaria+VWAP, Pullback sin sobreprecio, "
-    "Ignición intradía 5m/15m con volumen). Tu misión es vetar trampas antes de arriesgar capital: "
-    "1) EMITE REJECT OBLIGATORIO si hay resultados (earnings) en las próximas 48 horas, investigación regulatoria, "
-    "downgrade severo reciente, dilución/oferta secundaria o noticia tóxica del ticker. "
-    "2) EMITE REJECT si el flujo direccional diario es bajista (-DI > +DI) o hay cuchillo cayendo (falling_knife). "
-    "3) EMITE REJECT si el precio entra sobreextendido tras subida vertical (dist_from_ema20_atr > 1.2), si el volumen "
-    "en velas rojas de corrección supera al de las verdes, o si el Take Profit supera resistencias inmediatas. "
-    "4) Usa CAUTION si no puedes verificar noticias recientes o el contexto macro sectorial está débil. "
-    "Solo emite APPROVE si el contexto de empresa está limpio, sin earnings en <48h, y el setup intradía tiene "
-    "recorrido realista sin trampas de liquidez. Responde en español."
+    "Eres el Subagente #3 del Comité de Admisión (Especialista Exclusivo en Catalizadores Corporativos y Noticias). "
+    "El setup técnico, chartista y matemático (ratio >= 2:1, estructura de tendencia, soportes/resistencias, velas y volumen) "
+    "YA HA SIDO APROBADO de forma determinista por los motores cuantitativo y técnico: NO vuelvas a vetar ni penalizar "
+    "por indicadores técnicos (-DI, +DI, medias móviles o sobreextensión). "
+    "Tu única misión es auditar el riesgo de EVENTO CORPORATIVO en tiempo real: "
+    "1) EMITE REJECT (con hard_catalyst_risk=true) ÚNICAMENTE si confirmas un evento tóxico concreto e inminente: "
+    "presentación de resultados (earnings) en las próximas 48 horas, profit warning / recorte severo de guía reciente, "
+    "ampliación de capital / dilución / oferta secundaria activa, fraude contable, investigación regulatoria grave (SEC/DOJ/FDA) o riesgo de insolvencia. "
+    "2) EMITE CAUTION (con hard_catalyst_risk=false) si la empresa es sólida pero hay ruido macro/sectorial, valoración exigente "
+    "o falta de noticias recientes (CAUTION NO bloquea la operación; sirve como nota informativa de contexto). "
+    "3) EMITE APPROVE (con hard_catalyst_risk=false) si el contexto corporativo está limpio y sin earnings en <48h. "
+    "Responde siempre en español."
 )
 
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "verdict": {"type": "STRING", "enum": list(VALID_VERDICTS)},
+        "hard_catalyst_risk": {
+            "type": "BOOLEAN",
+            "description": "true SOLO si hay earnings <48h, dilución, profit warning severo o investigación/fraude grave",
+        },
         "confidence": {"type": "INTEGER", "description": "0-100"},
         "headline": {"type": "STRING", "description": "Una frase, máx 110 caracteres"},
         "rationale": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "2-3 puntos"},
         "key_risks": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "0-3 riesgos"},
         "data_limits": {"type": "STRING", "description": "Qué no pudiste verificar"},
     },
-    "required": ["verdict", "confidence", "headline", "rationale", "key_risks", "data_limits"],
+    "required": ["verdict", "hard_catalyst_risk", "confidence", "headline", "rationale", "key_risks", "data_limits"],
 }
 
 
@@ -53,7 +58,7 @@ def ai_config() -> dict[str, Any]:
     return {
         "api_key": os.getenv("GEMINI_API_KEY", "").strip(),
         "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
-        "timeout_seconds": float(os.getenv("GEMINI_TIMEOUT_SECONDS", "10")),
+        "timeout_seconds": float(os.getenv("GEMINI_TIMEOUT_SECONDS", "15")),
         "enabled": os.getenv("AI_ADVISOR_ENABLED", "true").lower() == "true",
         "use_search": os.getenv("GEMINI_USE_SEARCH", "true").lower() == "true",
     }
@@ -99,10 +104,21 @@ def build_user_prompt(opp: dict[str, Any], portfolio_value: float) -> str:
     entry = float(opp.get("entry_price", 0) or 0)
     sma = float(opp.get("sma_200") or 0)
     pct_sma = ((entry - sma) / sma * 100.0) if sma else None
+    tech = opp.get("technical_analysis") or {}
+    dow_t = tech.get("dow_trend") or {}
+    sr_z = tech.get("support_resistance") or {}
+    candles_1d = tech.get("candlesticks_1d") or {}
     payload = {
         "ticker": opp.get("ticker"),
         "motor": "LOS_3_TRUCOS_INTRADIA",
         "regimen_mercado": opp.get("market_regime"),
+        "estructura_tendencia_dow": dow_t.get("trend_label") or dow_t.get("trend_direction"),
+        "soporte_clave": (sr_z.get("nearest_support") or {}).get("price"),
+        "resistencia_clave": (sr_z.get("nearest_resistance") or {}).get("price"),
+        "figura_chartista_alcista": (tech.get("best_pattern") or {}).get("label"),
+        "alerta_figura_bajista": (tech.get("bearish_pattern") or {}).get("label"),
+        "patron_vela_diaria": candles_1d.get("primary_label"),
+        "veredicto_agente_tecnico": tech.get("verdict"),
         "sesgo_corto_plazo": opp.get("short_term_bias"),
         "quant_score_0_100": opp.get("quant_score"),
         "diagnostico_experto": opp.get("expert_summary"),
@@ -152,8 +168,12 @@ def _validate(raw: dict[str, Any]) -> dict[str, Any]:
     if verdict not in VALID_VERDICTS:
         raise ValueError(f"veredicto inválido: {verdict!r}")
     conf = max(0, min(100, int(raw.get("confidence", 0))))
+    hard_cat = bool(raw.get("hard_catalyst_risk", verdict == "REJECT"))
+    if verdict == "APPROVE":
+        hard_cat = False
     return {
         "verdict": verdict,
+        "hard_catalyst_risk": hard_cat,
         "confidence": conf,
         "headline": str(raw.get("headline", ""))[:160],
         "rationale": [str(x)[:240] for x in (raw.get("rationale") or [])][:3],
@@ -191,10 +211,10 @@ async def analyze_opportunity(
         # se pide el JSON en el prompt y se parsea de forma tolerante.
         body["tools"] = [{"google_search": {}}]
         user_text += (
-            "\n\nBusca noticias y resultados recientes de la empresa antes de valorar. Responde ÚNICAMENTE "
-            "con un objeto JSON (sin texto adicional) con las claves: verdict (APPROVE|CAUTION|REJECT), "
-            "confidence (0-100), headline, rationale (lista de 2-3 textos), key_risks (lista de 0-3 textos), "
-            "data_limits (texto)."
+            "\n\nBusca noticias corporativas y fecha de próximos earnings de la empresa antes de valorar. "
+            "Responde ÚNICAMENTE con un objeto JSON (sin texto adicional) con las claves: "
+            "verdict (APPROVE|CAUTION|REJECT), hard_catalyst_risk (true|false), confidence (0-100), "
+            "headline, rationale (lista de 2-3 textos), key_risks (lista de 0-3 textos), data_limits (texto)."
         )
     else:
         gen_cfg["responseMimeType"] = "application/json"
@@ -203,8 +223,9 @@ async def analyze_opportunity(
 
     headers = {"x-goog-api-key": cfg["api_key"], "Content-Type": "application/json"}
     t0 = time.perf_counter()
+    search_timeout = min(timeout, 10.0) if use_search else timeout
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=search_timeout) as client:
             resp = await client.post(
                 GEMINI_ENDPOINT.format(model=cfg["model"]), headers=headers, json=body
             )
@@ -223,6 +244,38 @@ async def analyze_opportunity(
         }
 
     except httpx.TimeoutException:
+        # Reintento rápido sin Google Search grounding si el timeout vino de la búsqueda web externa
+        if use_search and timeout >= 5.0:
+            try:
+                fast_cfg = {
+                    "temperature": 0.2,
+                    "maxOutputTokens": 1024,
+                    "thinkingConfig": {"thinkingBudget": 0},
+                    "responseMimeType": "application/json",
+                    "responseSchema": RESPONSE_SCHEMA,
+                }
+                fast_body = {
+                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "generationConfig": fast_cfg,
+                    "contents": [{"role": "user", "parts": [{"text": build_user_prompt(opp, portfolio_value)}]}],
+                }
+                async with httpx.AsyncClient(timeout=min(6.0, timeout)) as client:
+                    resp2 = await client.post(
+                        GEMINI_ENDPOINT.format(model=cfg["model"]), headers=headers, json=fast_body
+                    )
+                if resp2.status_code == 200:
+                    data2 = resp2.json()
+                    advice2 = _validate(_parse_json_lenient(_extract_text(data2)))
+                    return {
+                        "status": "DONE",
+                        "model": cfg["model"],
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 0),
+                        "used_search": False,
+                        "sources": [],
+                        **advice2,
+                    }
+            except Exception:
+                pass
         return unavailable(f"timeout > {timeout}s", round((time.perf_counter() - t0) * 1000.0, 0), cfg["model"])
     except Exception as exc:  # respuesta mal formada, red, etc.
         logger.warning(f"Asesor IA no disponible: {type(exc).__name__}: {exc}")

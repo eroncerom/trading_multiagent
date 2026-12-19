@@ -2,15 +2,27 @@
 
 import React from "react";
 import clsx from "clsx";
-import { ArrowLeft, Loader2, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, Loader2, AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 import { CandlestickBracketChart } from "./CandlestickBracketChart";
 import { OneClickExecutionCard } from "./OneClickExecutionCard";
-import type { CandleResponse, OpportunityItem } from "@/types/trading";
+import type { CandleInterval, CandleResponse, OpportunityItem } from "@/types/trading";
+
+const TIMEFRAME_OPTIONS: { value: CandleInterval; label: string }[] = [
+  { value: "5m", label: "5m" },
+  { value: "15m", label: "15m" },
+  { value: "1h", label: "1h" },
+  { value: "1d", label: "1D" },
+];
 
 interface InstantActionViewProps {
   ticker: string;
+  interval: CandleInterval;
+  onIntervalChange: (interval: CandleInterval) => void;
   candleData: CandleResponse | null | undefined;
   isLoadingCandles: boolean;
+  isFetchingCandles?: boolean;
+  onRefreshCandles?: () => void;
+  candlesError?: string | null;
   opportunity: OpportunityItem | undefined;
   totalAssets?: number;
   onBackToRadar: () => void;
@@ -23,8 +35,13 @@ interface InstantActionViewProps {
 
 export function InstantActionView({
   ticker,
+  interval,
+  onIntervalChange,
   candleData,
   isLoadingCandles,
+  isFetchingCandles,
+  onRefreshCandles,
+  candlesError,
   opportunity,
   totalAssets,
   onBackToRadar,
@@ -40,6 +57,9 @@ export function InstantActionView({
   const takeProfitPrice =
     opportunity?.order_sizing?.take_profit_price ?? candleData?.bracket_preview?.take_profit_price;
   const ind = candleData?.indicators;
+  const tech = opportunity?.technical_analysis ?? candleData?.technical_analysis;
+  const nearestSup = tech?.support_resistance?.nearest_support;
+  const nearestRes = tech?.support_resistance?.nearest_resistance;
   const score = opportunity?.quant_score ?? ind?.quant_score ?? 50;
   const fallingKnife = opportunity?.falling_knife ?? ind?.falling_knife ?? false;
   const regime = opportunity?.market_regime ?? ind?.regime ?? "NEUTRAL";
@@ -55,7 +75,43 @@ export function InstantActionView({
           <ArrowLeft className="h-4 w-4" /> Volver al Radar {totalAssets ? `(${totalAssets} Activos)` : ""}
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-lg border border-line bg-surface p-0.5">
+            {TIMEFRAME_OPTIONS.map((tf) => (
+              <button
+                key={tf.value}
+                type="button"
+                onClick={() => onIntervalChange(tf.value)}
+                className={clsx(
+                  "rounded-md px-2 py-0.5 text-[10px] font-bold transition-colors",
+                  interval === tf.value
+                    ? "bg-ink text-white"
+                    : "text-ink-soft hover:text-ink",
+                )}
+              >
+                {tf.label}
+              </button>
+            ))}
+          </div>
+
+          {onRefreshCandles && (
+            <button
+              type="button"
+              onClick={onRefreshCandles}
+              title="Refrescar velas ahora"
+              className="flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-soft hover:text-ink transition-colors"
+            >
+              <RefreshCw className={clsx("h-3 w-3", isFetchingCandles && "animate-spin text-scan")} />
+              {candleData?.generated_at
+                ? new Date(candleData.generated_at).toLocaleTimeString("es-ES", {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })
+                : "Auto 10s"}
+            </button>
+          )}
+
           <span className="text-xs font-bold text-ink">{ticker} · Estructura Corto Plazo</span>
           <span
             className={clsx(
@@ -96,7 +152,17 @@ export function InstantActionView({
             entryPrice={entryPrice}
             stopLossPrice={stopLossPrice}
             takeProfitPrice={takeProfitPrice}
+            supportPrice={nearestSup?.price}
+            supportTouches={nearestSup?.touches}
+            resistancePrice={nearestRes?.price}
+            resistanceTouches={nearestRes?.touches}
           />
+        ) : candlesError ? (
+          <div className="flex h-full flex-col items-center justify-center gap-1.5 px-4 text-center text-xs text-sell">
+            <AlertTriangle className="h-5 w-5" />
+            <span className="font-semibold">No se pudieron cargar las velas de {ticker}</span>
+            <span className="text-[11px] text-ink-soft break-all">{candlesError}</span>
+          </div>
         ) : (
           <div className="flex h-full items-center justify-center text-xs text-ink-soft">
             Cargando velas históricas de {ticker}...
@@ -151,6 +217,48 @@ export function InstantActionView({
                 : "SIN DISPARO ACTIVO"}
             </span>
           </div>
+
+          {tech && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line/70 bg-slate-50/70 px-2.5 py-1.5 text-[11px]">
+              <span className="font-bold text-ink">Chequeo Técnico Chartista:</span>
+              <span
+                className={clsx(
+                  "rounded-full px-2 py-0.5 text-[10px] font-bold uppercase",
+                  tech.verdict === "APPROVE" && "bg-buy-bg text-buy border border-emerald-200",
+                  tech.verdict === "WATCHLIST" && "bg-warn-bg text-warn border border-amber-200",
+                  tech.verdict === "REJECT" && "bg-sell-bg text-sell border border-rose-200",
+                )}
+              >
+                {tech.verdict} ({tech.confidence}%)
+              </span>
+              {tech.dow_trend?.trend_label && (
+                <span className="rounded bg-white border border-line px-1.5 py-0.5 text-[10px] font-semibold text-ink">
+                  {tech.dow_trend.trend_label}
+                </span>
+              )}
+              {nearestSup && (
+                <span className="num text-[10px] font-semibold text-teal-700">
+                  Soporte ${nearestSup.price.toFixed(2)} ({nearestSup.touches}x)
+                </span>
+              )}
+              {nearestRes && (
+                <span className="num text-[10px] font-semibold text-amber-700">
+                  · Resistencia ${nearestRes.price.toFixed(2)} ({nearestRes.touches}x)
+                </span>
+              )}
+              {tech.bearish_pattern && (
+                <span className="rounded bg-rose-50 border border-rose-200 px-1.5 py-0.5 text-[10px] font-bold text-sell">
+                  ⚠ {tech.bearish_pattern.label}
+                </span>
+              )}
+              {tech.candlesticks_1d?.primary_label && (
+                <span className="rounded bg-white border border-line px-1.5 py-0.5 text-[10px] font-semibold text-ink">
+                  🕯 {tech.candlesticks_1d.primary_label}
+                </span>
+              )}
+              <span className="text-[10px] text-ink-soft">— {tech.headline}</span>
+            </div>
+          )}
 
           {ind?.expert_criteria && ind.expert_criteria.length > 0 && (
             <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px] md:grid-cols-3">

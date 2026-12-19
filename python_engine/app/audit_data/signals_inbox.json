@@ -1,1 +1,172 @@
-{}
+{
+  "ALL": {
+    "ticker": "ALL",
+    "market_regime": "BULLISH_PULLBACK",
+    "setup_archetype": "SWING_PULLBACK_H4",
+    "short_term_bias": "LONG_CONVICTION",
+    "quant_score": 97,
+    "falling_knife": false,
+    "recent_swing_high": 280.0,
+    "intraday_swing_high": 263.97,
+    "expert_summary": "Setup Swing H4 APROBADO (15m): Tendencia 1D alcista, pullback RSI(2)=3.4 y giro sobre VWAP $257.31.",
+    "expert_criteria": [
+      {
+        "label": "Regla 1 · Tendencia Alcista 1D (SMA200 + EMA20>SMA50)",
+        "passed": true,
+        "detail": "Precio $257.56 | EMA20 $263.56 vs SMA50 $254.66 | SMA200 $235.58 | Ret1D -1.14%"
+      },
+      {
+        "label": "Regla 2 · Pullback Profundo (RSI2 <= 10 o RSI5 <= 25)",
+        "passed": true,
+        "detail": "RSI(2)_1D: 3.4 · RSI(5)_1D: 23.8"
+      },
+      {
+        "label": "Regla 3 · Giro Intradía 15m (Verde + >= VWAP + Rompe High[t-1])",
+        "passed": true,
+        "detail": "TF 15m · Precio $257.61 vs VWAP $257.31 · Verde=Sí · RompeHigh=Sí"
+      }
+    ],
+    "technical_analysis": {
+      "status": "DONE",
+      "verdict": "APPROVE",
+      "confidence": 74,
+      "headline": "Tendencia alcista 1D confirmada (Precio $257.56 > EMA20 $263.56 > SMA50 $254.66 > SMA200 $235.58).",
+      "trend_ok": true,
+      "pattern_status": "NONE",
+      "best_pattern": null,
+      "hourly_confirmation": {
+        "available": true,
+        "confirmed": true,
+        "hourly_close": 257.61,
+        "hourly_ema20": 257.49,
+        "hourly_rsi": 47.2,
+        "reason": "Confirmación 1H OK: cierre $257.61 >= EMA20_1H $257.49, RSI_1H 47.2."
+      },
+      "checks": [
+        {
+          "label": "Sin caída libre (Anti-Cuchillo)",
+          "passed": true,
+          "detail": "Retorno 1D -1.14%"
+        },
+        {
+          "label": "Flujo direccional constructivo (+DI >= -DI o ruptura)",
+          "passed": true,
+          "detail": "+DI 29.0 vs -DI 27.7"
+        },
+        {
+          "label": "Sin sobrecompra extrema (RSI14 <= 72)",
+          "passed": true,
+          "detail": "RSI(14)=43.8"
+        },
+        {
+          "label": "Sin techo inmediato en SMA200",
+          "passed": true,
+          "detail": "Precio $257.56 vs SMA200 $235.58"
+        }
+      ],
+      "reasons": [
+        "Tendencia alcista 1D confirmada (Precio $257.56 > EMA20 $263.56 > SMA50 $254.66 > SMA200 $235.58)."
+      ]
+    },
+    "dual_gate": {
+      "passed": false,
+      "status": "BLOCKED_FUNDAMENTAL",
+      "fail_closed": true,
+      "fundamental_ok": false,
+      "fundamental_verdict": "PENDING",
+      "technical_ok": true,
+      "technical_verdict": "APPROVE",
+      "reason": "Bloqueado por Agente Fundamental (UNAVAILABLE): sin aprobación fundamental."
+    },
+    "entry_price": 257.61,
+    "stop_loss_price": 243.77,
+    "take_profit_price": 278.74,
+    "ema_20": 263.56,
+    "ema20_slope_pct": -0.13,
+    "sma_50": 254.66,
+    "sma_200": 235.58,
+    "atr_14": 6.29,
+    "rsi_14": 43.8,
+    "rvol_20": 0.3,
+    "ret_1d_pct": -1.14,
+    "ret_5d_pct": -3.68,
+    "close_location_value": 0.49,
+    "candle_body_atr": -0.11,
+    "stoch_k": 7.64,
+    "stoch_d": 24.44,
+    "adx": 24.7,
+    "plus_di": 29.0,
+    "minus_di": 27.7,
+    "di_spread": 1.4,
+    "vwap": 257.31,
+    "ema20_15m": 259.42,
+    "atr_15m": 0.9043,
+    "rsi_15m": 31.5,
+    "rvol_intraday": 0.11,
+    "pullback_low": 255.96,
+    "dist_from_ema20_atr": -2.0,
+    "avg_red_pb_vol": 3207.0,
+    "avg_green_imp_vol": 5383.0,
+    "portfolio_value_used": 4898.17,
+    "detected_at": "2026-12-11T16:22:47.446292+00:00",
+    "viable": true,
+    "order_sizing": {
+      "viable": true,
+      "shares_to_buy": 2,
+      "invested_capital": 515.22,
+      "total_capital_allocated": 515.22,
+      "portfolio_allocation_pct": 10.52,
+      "max_capital_allowed_per_trade": 979.63,
+      "allocation_tier": "FIXED_CAP (20.0%)",
+      "entry_limit_price": 257.61,
+      "stop_loss_price": 243.77,
+      "take_profit_price": 278.74,
+      "max_risk_eur": 29.68,
+      "expected_profit_eur": 40.26,
+      "commissions_eur": 2.0,
+      "commission_to_profit_ratio": 0.0473,
+      "rejection_reason": null,
+      "financial_metrics": {
+        "max_loss_with_commissions": 29.68,
+        "portfolio_risk_pct": 0.61,
+        "expected_net_profit": 40.26,
+        "net_reward_risk_ratio": 1.36,
+        "round_trip_commission": 2.0,
+        "commission_to_gross_profit_pct": 4.73
+      }
+    },
+    "financial_metrics": {
+      "max_loss_with_commissions": 29.68,
+      "portfolio_risk_pct": 0.61,
+      "expected_net_profit": 40.26,
+      "net_reward_risk_ratio": 1.36,
+      "round_trip_commission": 2.0,
+      "commission_to_gross_profit_pct": 4.73
+    },
+    "cluster_id": "FINTECH_INSURANCE_REIT",
+    "macro_regime_status": "RISK_OFF_LOCKDOWN",
+    "ai_thesis": {
+      "source": "DETERMINISTIC_QUANT",
+      "lines": [
+        "Setup Swing H4 APROBADO (15m): Tendencia 1D alcista, pullback RSI(2)=3.4 y giro sobre VWAP $257.31.",
+        "Intradía 15m: VWAP $257.31 · EMA20_15m $259.42 · RVOL 0.11x · RSI15m 31.5.",
+        "Riesgo 0.61% (-$29.68) → Neto esperado +$40.26 (Comisión 4.73%)."
+      ]
+    },
+    "opportunity_id": "opp-all-1797006071",
+    "first_seen_at": "2026-12-11T16:21:11.004855+00:00",
+    "price": 257.61,
+    "breakeven_trigger_price": 274.22,
+    "breakeven_lock_price": 259.69,
+    "trailing_trigger_price": 278.37,
+    "trailing_lock_price": 265.91,
+    "risk_per_share": 13.84,
+    "reward_risk_ratio": 1.53,
+    "shares_to_buy": 2,
+    "sizing_viable": true,
+    "trigger_agent_ready": true,
+    "trigger_agent_timestamp": "2026-12-11T16:22:48.507946+00:00",
+    "queued_timestamp": 1797006168.5079613,
+    "bus_status": "QUEUED"
+  }
+}

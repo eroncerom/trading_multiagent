@@ -133,13 +133,45 @@ class TestThreeTricksMotor(unittest.TestCase):
     def test_1_bracket_levels_and_065pct_risk_h4(self):
         brackets = self.trigger.calculate_bracket_levels(
             entry_price=150.00,
-            atr_14=3.00,  # 1.8 * 3.00 = 5.40
+            atr_14=3.00,  # 1.5 * 3.00 = 4.50
             strategy_params=self.params,
         )
-        self.assertEqual(brackets["risk_per_share"], 5.40)
-        self.assertEqual(brackets["stop_loss_price"], 144.60)
-        self.assertEqual(brackets["take_profit_price"], 160.80)  # +2.0R
-        self.assertEqual(brackets["breakeven_trigger_price"], 156.48)  # +1.20R
+        self.assertEqual(brackets["risk_per_share"], 4.50)
+        self.assertEqual(brackets["stop_loss_price"], 145.50)
+        self.assertEqual(brackets["take_profit_price"], 159.00)  # +2.0R fallback sin techo previo
+        self.assertEqual(brackets["breakeven_trigger_price"], 154.50)  # Escalón 1: 50% de recorrido a TP
+        self.assertEqual(brackets["trailing_trigger_price"], 156.30)   # Escalón 2: 70% de recorrido a TP
+        self.assertEqual(brackets["near_tp_trigger_price"], 157.65)    # Escalón 3: 85% de recorrido a TP
+
+        # Con resistencia Swing High 6M cercana: RECORTA el TP bajo la resistencia y CIÑE el SL para mantener 2:1
+        capped = self.trigger.calculate_bracket_levels(
+            entry_price=150.00,
+            atr_14=3.00,
+            strategy_params=self.params,
+            recent_swing_high=158.00,
+        )
+        self.assertTrue(capped["tp_trimmed_by_resistance"])
+        self.assertEqual(capped["take_profit_price"], 157.40)  # 158.00 - 0.20*3.00 (+7.40)
+        self.assertEqual(capped["risk_per_share"], 3.70)       # Ajustado a 7.40 / 2.0 (>= 0.85*3.00=2.55)
+        self.assertEqual(capped["stop_loss_price"], 146.30)
+        self.assertAlmostEqual(capped["reward_risk_ratio"], 2.00, places=2)
+
+        # Si la resistencia está pegada a la entrada y obligaría a operar ~1:1, sizing lo rechaza
+        glued = self.trigger.calculate_bracket_levels(
+            entry_price=150.00,
+            atr_14=3.00,
+            strategy_params=self.params,
+            recent_swing_high=153.50,  # TP recortado = 152.90 (+2.90) vs suelo SL 2.55 -> 1.14:1
+        )
+        glued_sizing = self.trigger.calculate_position_sizing(
+            portfolio_value=5000.0,
+            entry_price=150.00,
+            stop_loss_price=glued["stop_loss_price"],
+            take_profit_price=glued["take_profit_price"],
+            strategy_params=self.params,
+        )
+        self.assertFalse(glued_sizing["viable"])
+        self.assertIn("r:r", glued_sizing["rejection_reason"].lower())
 
         sizing = self.trigger.calculate_position_sizing(
             portfolio_value=5000.0,
@@ -149,10 +181,21 @@ class TestThreeTricksMotor(unittest.TestCase):
             strategy_params=self.params,
         )
         self.assertTrue(sizing["viable"], msg=sizing.get("rejection_reason"))
-        # Riesgo 0.65% de 5000 = $32.50 máx (5 acciones * 5.40 + $2 comm = $29.00)
-        self.assertLessEqual(sizing["max_risk_eur"], 32.50)
-        self.assertLessEqual(sizing["invested_capital"], 1000.0)  # tope 20% = $1,000
+        # Riesgo 1.0% de 5000 = $50.00 máx y tope 25% = $1,250
+        self.assertLessEqual(sizing["max_risk_eur"], 50.00)
+        self.assertLessEqual(sizing["invested_capital"], 1250.0)
         self.assertGreaterEqual(sizing["expected_profit_eur"], 4.0)
+
+        # Acción líder de precio alto ($460, ATR $14 -> SL $21) ahora SÍ puede comprar >= 1 acción con presupuesto 1.0%
+        high_px_sizing = self.trigger.calculate_position_sizing(
+            portfolio_value=5000.0,
+            entry_price=460.00,
+            stop_loss_price=439.00,
+            take_profit_price=502.00,
+            strategy_params=self.params,
+        )
+        self.assertTrue(high_px_sizing["viable"], msg=high_px_sizing.get("rejection_reason"))
+        self.assertGreaterEqual(high_px_sizing["shares_to_buy"], 1)
 
     def test_2_commission_and_min_net_profit_gate(self):
         # Si el potencial neto es < $4.00, debe rechazar
@@ -223,9 +266,30 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertFalse(res_vwap["signal_triggered"])
         self.assertIn("VWAP", res_vwap["block_reason"])
 
+        # Caso D: vela intradía AÚN EN FORMACIÓN (a mitad de los 15m) cuando la vela previa cerrada fue roja -> BLOQUEA
+        last_bar_start = df_15m_ok.index[-1].to_pydatetime()
+        mid_bar_now = last_bar_start + pd.Timedelta(minutes=6)
+        intra_forming = extract_intraday_features(df_15m_ok, now_utc=mid_bar_now)
+        self.assertTrue(intra_forming["last_bar_forming"])
+        self.assertFalse(intra_forming["candle_green"])  # iloc[-2] era la vela roja de pullback
+        res_forming = evaluate_three_tricks(daily_pb, intra_forming, self.params)
+        self.assertFalse(res_forming["signal_triggered"])
+
+        # Caso E: gap bajista no recuperado (como SPGI el 17/11) o volumen fantasma (como ALL 0.11x) -> BLOQUEA
+        daily_gap_trap = {**daily_pb, "gap_1d_pct": -1.45, "open_1d": 148.50}
+        res_gap = evaluate_three_tricks(daily_gap_trap, intra_above, self.params)
+        self.assertFalse(res_gap["signal_triggered"])
+        self.assertIn("Gap Bajista", res_gap["block_reason"])
+
+        intra_low_vol = {**intra_above, "rvol_intraday": 0.11, "curr_vol": 5000.0, "avg_red_pb_vol": 40000.0}
+        res_low_vol = evaluate_three_tricks(daily_pb, intra_low_vol, self.params)
+        self.assertFalse(res_low_vol["signal_triggered"])
+        self.assertIn("Volumen", res_low_vol["block_reason"])
+
     def test_5_ai_advisor_committee_3_prompt_contract(self):
         self.assertIn("48", ai_advisor.SYSTEM_PROMPT)
-        self.assertIn("-DI > +DI", ai_advisor.SYSTEM_PROMPT)
+        self.assertIn("hard_catalyst_risk", ai_advisor.SYSTEM_PROMPT)
+        self.assertIn("NO vuelvas a vetar", ai_advisor.SYSTEM_PROMPT)
         prompt = ai_advisor.build_user_prompt(
             {
                 "ticker": "NVDA",
@@ -246,6 +310,37 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(parsed["motor"], "LOS_3_TRUCOS_INTRADIA")
         self.assertEqual(parsed["vwap_sesion"], 139.2)
         self.assertEqual(parsed["rvol_intradia"], 1.6)
+
+        # Persistencia intradía 15m de 3 velas: si la vela previa rompió con volumen y la actual consolida sobre VWAP, sigue activa
+        df_15m_brk = _make_intraday_15m_pullback_ignition()
+        next_ts = df_15m_brk.index[-1] + pd.Timedelta(minutes=15)
+        last_c = float(df_15m_brk["Close"].iloc[-1])
+        pause_row = pd.DataFrame(
+            {
+                "Open": [last_c],
+                "High": [last_c + 0.03],
+                "Low": [last_c - 0.04],
+                "Close": [last_c - 0.01],  # Pequeña vela pausa roja sin perder apertura de ignición ni VWAP
+                "Volume": [85_000.0],
+            },
+            index=pd.DatetimeIndex([next_ts]),
+        )
+        df_15m_persisted = pd.concat([df_15m_brk, pause_row])
+        intra_persisted = extract_intraday_features(df_15m_persisted)
+        self.assertTrue(intra_persisted["recent_ignition_active"])
+        self.assertEqual(intra_persisted["ignition_bars_ago"], 1)
+
+        df_d = _make_daily_df(bullish=True)
+        df_pb = df_d.copy()
+        df_pb.iloc[-2, df_pb.columns.get_loc("Close")] = df_pb["Close"].iloc[-3] * 0.985
+        df_pb.iloc[-1, df_pb.columns.get_loc("Close")] = df_pb["Close"].iloc[-2] * 0.982
+        daily_pb = evaluate_daily_structure(df_pb)
+        res_persisted = evaluate_three_tricks(
+            daily_pb,
+            {**intra_persisted, "price": round(intra_persisted["vwap"] + 0.15, 2)},
+            self.params,
+        )
+        self.assertTrue(res_persisted["signal_triggered"], msg=res_persisted.get("block_reason"))
 
     def test_6_position_guardian_h4_be_plus_rsi2_and_time_exit(self):
         midday_utc = datetime(2026, 4, 9, 17, 0, tzinfo=timezone.utc)  # 13:00 ET
@@ -272,12 +367,12 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(hold_res["action_type"], "NONE")
         self.assertEqual(hold_res["regime_code"], "HOLD_STEADY")
 
-        # B) En +0.60R aún NO activa BE+ (espera a +1.20R)
+        # B) En 30% del recorrido al TP (+0.60R) aún NO activa Escalón 1 (espera al 50% del TP)
         no_early_be = evaluate_position_guardian(
             symbol="NVDA",
             qty=5,
             entry_price=150.0,
-            current_price=153.24,  # +0.60R
+            current_price=153.24,  # 30% de TP
             current_sl=144.60,
             current_tp=160.80,
             peak_price=153.24,
@@ -290,17 +385,17 @@ class TestThreeTricksMotor(unittest.TestCase):
         )
         self.assertEqual(no_early_be["action_type"], "NONE")
 
-        # C) En +1.20R activa Candado Breakeven+: Entrada + ($2 comm + $3 neto)/5 = $151.00
+        # C) Escalón 1 (50% del recorrido al TP = $155.40): activa Candado Breakeven+ ($151.00)
         be_res = evaluate_position_guardian(
             symbol="NVDA",
             qty=5,
             entry_price=150.0,
-            current_price=156.48,  # +1.20R
+            current_price=155.50,  # 50.9% del TP
             current_sl=144.60,
             current_tp=160.80,
-            peak_price=156.48,
+            peak_price=155.50,
             initial_risk_per_share=5.40,
-            unrealized_pl=32.40,
+            unrealized_pl=27.50,
             clv_daily=0.80,
             intraday_sig={},
             params=self.params,
@@ -309,6 +404,65 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(be_res["action_type"], "ADJUST_SL")
         self.assertEqual(be_res["regime_code"], "BREAKEVEN_LOCK")
         self.assertEqual(be_res["recommended_sl"], 151.00)
+
+        # C2) Escalón 2 (70% del TP = $157.56): activa Trailing 50% MFE
+        st2_res = evaluate_position_guardian(
+            symbol="NVDA",
+            qty=5,
+            entry_price=150.0,
+            current_price=157.80,  # 72.2% del TP (MFE = +7.80 -> 50% = $153.90)
+            current_sl=151.00,
+            current_tp=160.80,
+            peak_price=157.80,
+            initial_risk_per_share=5.40,
+            unrealized_pl=39.00,
+            clv_daily=0.82,
+            intraday_sig={},
+            params=self.params,
+            now_utc=midday_utc,
+        )
+        self.assertEqual(st2_res["action_type"], "ADJUST_SL")
+        self.assertEqual(st2_res["regime_code"], "TRAILING_PROFIT_LOCK_50")
+        self.assertEqual(st2_res["recommended_sl"], 153.90)
+
+        # C3) REPLAY FORENSE EXACTO DE SPGI (Entrada $460.65, SL $437.42, TP $483.90, Pico $481.19 = 88.3% del TP)
+        spgi_stage3 = evaluate_position_guardian(
+            symbol="SPGI",
+            qty=1,
+            entry_price=460.65,
+            current_price=480.80,
+            current_sl=437.42,
+            current_tp=483.90,
+            peak_price=481.19,  # 88.3% hacia el TP (Escalón 3 >= 85% -> blinda 75% de +20.54 = $476.05)
+            initial_risk_per_share=22.97,
+            unrealized_pl=20.15,
+            clv_daily=0.70,
+            intraday_sig={},
+            params=self.params,
+            now_utc=midday_utc,
+        )
+        self.assertEqual(spgi_stage3["action_type"], "ADJUST_SL")
+        self.assertEqual(spgi_stage3["regime_code"], "NEAR_TP_PROFIT_LOCK_75")
+        self.assertAlmostEqual(spgi_stage3["recommended_sl"], 476.05, places=1)
+
+        # C4) Si SPGI ya rebotó rápido a $474.50 antes de actualizarse el SL en Alpaca -> CIERRE INMEDIATO ANTI-REBOTE
+        spgi_fast_bounce = evaluate_position_guardian(
+            symbol="SPGI",
+            qty=1,
+            entry_price=460.65,
+            current_price=474.50,
+            current_sl=437.42,
+            current_tp=483.90,
+            peak_price=481.19,
+            initial_risk_per_share=22.97,
+            unrealized_pl=13.85,
+            clv_daily=0.30,
+            intraday_sig={},
+            params=self.params,
+            now_utc=midday_utc,
+        )
+        self.assertEqual(spgi_fast_bounce["action_type"], "CLOSE_IMMEDIATELY")
+        self.assertEqual(spgi_fast_bounce["regime_code"], "PROFIT_LOCK_MARKET_CLOSE")
 
         # D) Ventana EOD NY (15:50 ET): RSI(2)_1D >= 75 y PnL neto > $4 -> RSI2_OVERBOUGHT_EXIT
         rsi_exit = evaluate_position_guardian(
@@ -331,7 +485,7 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(rsi_exit["action_type"], "CLOSE_IMMEDIATELY")
         self.assertEqual(rsi_exit["regime_code"], "RSI2_OVERBOUGHT_EXIT")
 
-        # E) Ventana EOD NY (15:50 ET): 12 días abierta -> TIME_EXIT_12D
+        # E) Salida por Tiempo (>= 12 días) funciona A MEDIODÍA (13:00 ET), no solo en los últimos 15 min
         time_exit = evaluate_position_guardian(
             symbol="AAPL",
             qty=5,
@@ -345,7 +499,7 @@ class TestThreeTricksMotor(unittest.TestCase):
             clv_daily=0.55,
             intraday_sig={},
             params=self.params,
-            now_utc=eod_utc,
+            now_utc=midday_utc,
             rsi2_daily=45.0,
             days_held=12.0,
         )
@@ -372,12 +526,22 @@ class TestThreeTricksMotor(unittest.TestCase):
     def test_8_strategy_params_json_valid_and_clusters_intact(self):
         params_path = Path(__file__).parent / "audit_data" / "strategy_params.json"
         data = json.loads(params_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], 51)
+        self.assertGreaterEqual(data["version"], 51)
         self.assertEqual(data["engine_mode"], "SWING_PULLBACK_H4")
-        self.assertEqual(data["max_portfolio_risk_per_trade_pct"], 0.0065)
+        self.assertTrue(data["cap_tp_at_swing_high_in_uptrend"])
+        self.assertFalse(data["ai_gate_fail_open"])
+        self.assertEqual(data["max_portfolio_risk_per_trade_pct"], 0.01)
+        self.assertEqual(data["max_position_allocation_pct"], 0.25)
+        self.assertFalse(data["ai_veto_on_caution"])
+        self.assertTrue(data["dual_gate_allow_tech_fallback_on_ai_unavailable"])
         self.assertEqual(data["max_concurrent_positions"], 6)
         self.assertEqual(data["commission_per_order"], 1.0)
         self.assertEqual(data["min_net_profit_usd"], 4.0)
+        self.assertEqual(data["atr_stop_loss_multiplier"], 1.5)
+        self.assertGreaterEqual(data["min_reward_risk_ratio"], 1.8)
+        self.assertEqual(data["tp_progress_stage1_be_pct"], 0.5)
+        self.assertEqual(data["tp_progress_stage2_trail_pct"], 0.7)
+        self.assertEqual(data["tp_progress_stage3_lock_pct"], 0.85)
         self.assertTrue(data["auto_adapt_positions"])
         self.assertEqual(len(data["clusters"]), 17)
 
@@ -412,7 +576,7 @@ class TestThreeTricksMotor(unittest.TestCase):
 
         fake_tf = types.ModuleType("alpaca.data.timeframe")
         fake_tf.TimeFrame = lambda amount, unit: (amount, unit)
-        fake_tf.TimeFrameUnit = types.SimpleNamespace(Minute="Minute")
+        fake_tf.TimeFrameUnit = types.SimpleNamespace(Minute="Minute", Hour="Hour")
 
         fake_reqs = types.ModuleType("alpaca.data.requests")
         fake_reqs.StockBarsRequest = lambda **kwargs: dict(kwargs)
@@ -459,6 +623,147 @@ class TestThreeTricksMotor(unittest.TestCase):
             res_fb = _fetch_alpaca_intraday_batch(["AAPL"], "15m", 5)
             self.assertIn("AAPL", res_fb)
             self.assertEqual([r["feed"] for r in recorded_reqs], ["sip", "iex"])
+
+        # Verificar que timeframe "1h" solicita realmente barras de 1 Hora (1, "Hour") y no de 5 minutos
+        recorded_reqs.clear()
+        with patch.dict(sys.modules, stub_mods), patch.dict(
+            os.environ, {"ALPACA_API_KEY": "pk_test", "ALPACA_SECRET_KEY": "sk_test", "ALPACA_DATA_FEED": "iex"}
+        ):
+            _fetch_alpaca_intraday_batch(["AAPL"], "1h", 20)
+            self.assertEqual(recorded_reqs[-1]["timeframe"], (1, "Hour"))
+
+    def test_10_auditor_does_not_auto_inflate_sl_on_empty_sessions(self):
+        from unittest.mock import patch
+        from audit_agent import IndependentAuditAgent
+
+        with patch.object(IndependentAuditAgent, "_save_json_list", return_value=None):
+            ag = IndependentAuditAgent()
+            initial_mult = ag.strategy_params["atr_stop_loss_multiplier"]
+            self.assertLessEqual(initial_mult, 1.65)
+            rep = ag.generate_critical_audit_report(
+                session_id="sess-empty-no-trades",
+                stop_reason="SERVER_SHUTDOWN",
+                market_watch_snapshot=[],
+                auto_apply_fixes=True,
+            )
+            self.assertFalse(rep["auto_applied"])
+            self.assertEqual(ag.strategy_params["atr_stop_loss_multiplier"], initial_mult)
+
+    def test_11_alpaca_oco_rearm_on_held_stop_and_close_unlock_and_2to1_guardrail(self):
+        import asyncio
+        import sys
+        import types
+        from unittest.mock import patch
+
+        # Stub ligero de módulos alpaca.trading y fastapi/main si faltan en entorno local sin Docker
+        fake_enums = types.ModuleType("alpaca.trading.enums")
+        fake_enums.OrderClass = types.SimpleNamespace(OCO="oco", BRACKET="bracket")
+        fake_enums.OrderSide = types.SimpleNamespace(SELL="sell", BUY="buy")
+        fake_enums.QueryOrderStatus = types.SimpleNamespace(OPEN="open", ALL="all", CLOSED="closed")
+        fake_enums.TimeInForce = types.SimpleNamespace(GTC="gtc", DAY="day")
+
+        fake_reqs = types.ModuleType("alpaca.trading.requests")
+        fake_reqs.ClosePositionRequest = lambda **kw: dict(kw)
+        fake_reqs.GetOrdersRequest = lambda **kw: dict(kw)
+        fake_reqs.LimitOrderRequest = lambda **kw: dict(kw)
+        fake_reqs.ReplaceOrderRequest = lambda **kw: dict(kw)
+        fake_reqs.StopLossRequest = lambda **kw: dict(kw)
+        fake_reqs.StopOrderRequest = lambda **kw: dict(kw)
+        fake_reqs.TakeProfitRequest = lambda **kw: dict(kw)
+
+        stub_mods = {
+            "alpaca": types.ModuleType("alpaca"),
+            "alpaca.trading": types.ModuleType("alpaca.trading"),
+            "alpaca.trading.enums": fake_enums,
+            "alpaca.trading.requests": fake_reqs,
+        }
+
+        actions_log: list[tuple[str, Any]] = []
+        tp_leg = types.SimpleNamespace(
+            id="leg-tp-1", side="sell", type="limit", status="new", limit_price=483.90, stop_price=None, legs=[]
+        )
+        sl_leg = types.SimpleNamespace(
+            id="leg-sl-1", side="sell", type="stop", status="held", limit_price=None, stop_price=437.42, legs=[]
+        )
+        parent_ord = types.SimpleNamespace(
+            id="ord-buy-1", side="buy", type="limit", status="filled", limit_price=461.08, stop_price=None, legs=[tp_leg, sl_leg]
+        )
+
+        class _FakeTradingClient:
+            def __init__(self):
+                self.open_cleared = False
+
+            def get_open_position(self, sym):
+                return types.SimpleNamespace(symbol=sym, qty="1", avg_entry_price="460.65", current_price="480.80")
+
+            def get_orders(self, filter=None):
+                st = (filter or {}).get("status")
+                if st == "open":
+                    return [] if self.open_cleared else [tp_leg]
+                return [parent_ord]
+
+            def replace_order_by_id(self, oid, req):
+                actions_log.append(("replace", oid, req))
+                if oid == "leg-sl-1":
+                    raise RuntimeError("422 cannot replace order in held status")
+                return types.SimpleNamespace(id="leg-tp-2", limit_price=req.get("limit_price"), stop_price=None, status="new")
+
+            def cancel_order_by_id(self, oid):
+                actions_log.append(("cancel", oid))
+                self.open_cleared = True
+
+            def submit_order(self, order_data=None):
+                actions_log.append(("submit_oco", order_data))
+                return types.SimpleNamespace(id="new-oco-99")
+
+            def close_position(self, sym, close_options=None):
+                if not self.open_cleared:
+                    raise RuntimeError("40310000 insufficient qty available for order")
+                actions_log.append(("close_position", sym))
+                return types.SimpleNamespace(id="close-mkt-1")
+
+        from position_guardian import (
+            PositionAdjustmentGuardrailError,
+            execute_alpaca_adjust_levels_sync,
+            execute_alpaca_close_position_sync,
+        )
+
+        fake_client = _FakeTradingClient()
+        synced_levels: list[tuple[str, Any, Any]] = []
+        with patch.dict(sys.modules, stub_mods):
+            # 1) Guardarraíl 2:1: rechaza recortar TP a $475 (1:0.62) mientras SL siga en pérdida ($437.42)
+            with self.assertRaises(PositionAdjustmentGuardrailError) as ctx:
+                execute_alpaca_adjust_levels_sync(
+                    client=fake_client,
+                    symbol="SPGI",
+                    take_profit_price=475.00,
+                    stop_loss_price=437.42,
+                )
+            self.assertIn("2:1", str(ctx.exception))
+
+            # 2) Subida de SL del Escalón 3 ($476.05) cuando la pata Stop está 'held':
+            #    replace falla -> cancela patas abiertas y re-arma un nuevo par OCO con SL $476.05
+            actions_log.clear()
+            fake_client.open_cleared = False
+            res_adj = execute_alpaca_adjust_levels_sync(
+                client=fake_client,
+                symbol="SPGI",
+                stop_loss_price=476.05,
+                on_levels_synced=lambda s, sl, tp: synced_levels.append((s, sl, tp)),
+            )
+            self.assertEqual(res_adj["status"], "LEVELS_ADJUSTED")
+            self.assertEqual(res_adj["adjusted"]["stop_loss"]["new_stop"], 476.05)
+            self.assertEqual(res_adj["adjusted"]["stop_loss"]["mode"], "OCO_REARMED")
+            self.assertTrue(any(a[0] == "cancel" for a in actions_log))
+            self.assertTrue(any(a[0] == "submit_oco" for a in actions_log))
+            self.assertEqual(synced_levels[-1], ("SPGI", 476.05, 483.90))
+
+            # 3) execute_alpaca_close_position_sync cancela primero órdenes abiertas (evita error 403) y luego cierra
+            actions_log.clear()
+            fake_client.open_cleared = False
+            res_close = execute_alpaca_close_position_sync(fake_client, "SPGI")
+            self.assertEqual(res_close["status"], "LIVE_POSITION_CLOSING")
+            self.assertEqual([a[0] for a in actions_log], ["cancel", "close_position"])
 
 
 if __name__ == "__main__":

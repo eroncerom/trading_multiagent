@@ -131,36 +131,42 @@ DEFAULT_CLUSTERS: dict[str, list[str]] = {
 }
 
 DEFAULT_STRATEGY_PARAMS: dict[str, Any] = {
-    "version": 51,
+    "version": 52,
     "engine_mode": "SWING_PULLBACK_H4",
     "stoch_k_window": 14,
-    "stoch_d_smooth": 4,
+    "stoch_d_smooth": 3,
     "adx_window": 14,
     "ema_fast_window": 20,
     "sma_mid_window": 50,
     "sma_window": 200,
     "rsi_window": 14,
     "atr_window": 14,
-    "rsi2_pullback_max": 10.0,
-    "rsi5_pullback_max": 25.0,
+    "rsi2_pullback_max": 15.0,
+    "rsi5_pullback_max": 30.0,
+    "enable_ema20_value_pullback": True,
     "rsi2_exit_overbought": 75.0,
     "max_hold_days": 12,
     "daily_max_drop_pct": -3.0,
-    "swing_max_entry_drop_pct": -2.0,
+    "swing_max_entry_drop_pct": -2.2,
     "min_quant_score": 70,
+    "min_intraday_trigger_rvol": 0.70,
+    "min_intraday_trigger_clv": 0.48,
+    "max_intraday_upper_wick_ratio": 0.45,
     "intraday_opening_cooldown_minutes": 15,
     "atr_stop_loss_multiplier": 1.50,
+    "min_sl_atr_multiplier": 0.85,
     "use_daily_atr_for_sl": True,
     "min_sl_price_pct": 0.008,
-    "max_sl_price_pct": 0.08,
+    "max_sl_price_pct": 0.06,
     "take_profit_reward_risk_ratio": 2.0,
-    "min_reward_risk_ratio": 1.50,
+    "min_reward_risk_ratio": 1.80,
+    "min_net_reward_risk_ratio": 1.50,
     "max_single_swing_gain_pct": 0.25,
     "cap_tp_at_swing_high_in_uptrend": True,
     "swing_tp_resistance_buffer_atr": 0.20,
-    "max_portfolio_risk_per_trade_pct": 0.0065,
+    "max_portfolio_risk_per_trade_pct": 0.01,
     "use_adaptive_allocation_cap": False,
-    "max_position_allocation_pct": 0.20,
+    "max_position_allocation_pct": 0.25,
     "max_concurrent_positions": 6,
     "virtual_portfolio_base": 5000.0,
     "commission_per_order": 1.0,
@@ -169,22 +175,31 @@ DEFAULT_STRATEGY_PARAMS: dict[str, Any] = {
     "swing_rsi2_min_net_profit_usd": 4.0,
     "max_session_drawdown_pct": 0.04,
     "enable_breakeven_protection": True,
+    "tp_progress_stage1_be_pct": 0.50,
+    "tp_progress_stage2_trail_pct": 0.70,
+    "tp_progress_stage3_lock_pct": 0.85,
+    "trailing_stage2_lock_mfe_pct": 0.50,
+    "trailing_stage3_lock_mfe_pct": 0.75,
     "breakeven_trigger_usd": 12.0,
-    "breakeven_trigger_r": 1.20,
+    "breakeven_trigger_r": 1.00,
+    "trailing_stage2_trigger_r": 1.40,
+    "trailing_stage3_trigger_r": 1.70,
     "breakeven_lock_r": 0.15,
     "breakeven_net_cushion_usd": 3.0,
     "enable_early_abort": False,
     "enable_eod_forced_intraday_close": False,
-    "eod_close_window_minutes": 15,
+    "eod_close_window_minutes": 30,
     "ai_gate_full_auto": True,
     "ai_gate_fail_open": False,
     "ai_gate_timeout_seconds": 12.0,
-    "ai_veto_on_caution": True,
+    "ai_veto_on_caution": False,
     "technical_gate_enabled": True,
     "technical_require_confirmed_pattern": False,
     "technical_require_hourly_confirmation": True,
     "technical_max_rsi14": 72.0,
     "dual_gate_fail_closed": True,
+    "dual_gate_allow_tech_fallback_on_ai_unavailable": True,
+    "dual_gate_tech_fallback_min_score": 78,
     "pivot_window": 3,
     "min_pattern_bars": 15,
     "max_pattern_bars": 120,
@@ -204,9 +219,10 @@ DEFAULT_STRATEGY_PARAMS: dict[str, Any] = {
     "macro_intraday_vwap_filter": False,
     "macro_market_breadth_min_advancing_pct": 0.20,
     "macro_cooldown_minutes_after_reversal": 15,
+    "auto_adapt_positions": True,
     "clusters": DEFAULT_CLUSTERS,
     "last_updated_at": None,
-    "last_updated_by": "SYSTEM_DEFAULT_V51_H4",
+    "last_updated_by": "SYSTEM_DEFAULT_V52_3STAGE",
 }
 
 
@@ -253,7 +269,7 @@ class IndependentAuditAgent:
         self.position_excursions: dict[str, dict[str, Any]] = self._load_json_dict(POSITION_EXCURSIONS_FILE)
         self._reconcile_lock = threading.Lock()
         self.dynamic_adjustments_log: list[dict[str, Any]] = self._load_json_list(DYNAMIC_ADJUSTMENTS_LOG_FILE)
-        self.auto_adapt_positions: bool = bool(self.strategy_params.get("auto_adapt_positions", False))
+        self.auto_adapt_positions: bool = bool(self.strategy_params.get("auto_adapt_positions", True))
         self._telemetry_cache: dict[str, Any] = {"timestamp": 0.0, "data": {}}
         self.last_cluster_audit: Optional[dict[str, Any]] = None
         self.last_active_positions_audit: Optional[dict[str, Any]] = None
@@ -294,6 +310,14 @@ class IndependentAuditAgent:
                     clusters["IPO_INCUBATOR"] = list(DEFAULT_CLUSTERS["IPO_INCUBATOR"])
                     merged["clusters"] = clusters
                     merged["version"] = max(int(merged.get("version", 1)), 10)
+                    needs_save = True
+
+                # Saneamiento defensivo: corregir valores degradados por auto-inflado histórico (>1.65x ATR o R:R < 1.80)
+                if float(merged.get("atr_stop_loss_multiplier", 1.50)) > 1.65:
+                    merged["atr_stop_loss_multiplier"] = 1.50
+                    needs_save = True
+                if float(merged.get("min_reward_risk_ratio", 1.80)) < 1.80:
+                    merged["min_reward_risk_ratio"] = 1.80
                     needs_save = True
 
                 if needs_save:
@@ -738,7 +762,87 @@ class IndependentAuditAgent:
         (incluyendo si saltó la pata de Take Profit o la pata de Stop Loss OCO) para calcular
         el PnL real, el múltiplo R y el motivo exacto de salida.
         """
-        if not alpaca_orders or not self.trades_cache:
+        if not alpaca_orders:
+            return 0
+
+        known_order_ids = {str(t.get("alpaca_order_id") or "") for t in self.trades_cache if t.get("alpaca_order_id")}
+        updated_count = 0
+
+        # Conciliar operaciones Bracket ejecutadas en Alpaca que no se hubieran volcado al ledger local (p.ej. AAPL 03/12)
+        for o in alpaca_orders:
+            oid = str(o.get("id") or "")
+            if not oid or oid in known_order_ids:
+                continue
+            o_side = str(o.get("side", "")).lower()
+            o_class = str(o.get("order_class", "")).lower()
+            o_status = str(o.get("status", "")).lower()
+            created_str = str(o.get("created_at") or "")
+            if (
+                "buy" in o_side
+                and "bracket" in o_class
+                and "filled" in o_status
+                and float(o.get("filled_qty") or o.get("qty") or 0) > 0
+                and created_str >= "2026-10-18"
+            ):
+                fill_px = float(o.get("filled_avg_price") or o.get("limit_price") or 0.0)
+                qty_i = int(float(o.get("filled_qty") or o.get("qty") or 1))
+                sl_leg_px = None
+                tp_leg_px = None
+                for leg in (o.get("legs") or []):
+                    if leg.get("stop_price") is not None and sl_leg_px is None:
+                        sl_leg_px = float(leg["stop_price"])
+                    if leg.get("limit_price") is not None and tp_leg_px is None:
+                        tp_leg_px = float(leg["limit_price"])
+                sl_eff = sl_leg_px if sl_leg_px is not None else round(fill_px * 0.97, 2)
+                tp_eff = tp_leg_px if tp_leg_px is not None else round(fill_px * 1.06, 2)
+                rps = max(0.01, round(fill_px - sl_eff, 2))
+                rwps = max(0.0, round(tp_eff - fill_px, 2))
+                imported_rec = {
+                    "trade_id": f"trd-reconciled-{oid[:8]}",
+                    "session_id": "alpaca-reconciled",
+                    "alpaca_order_id": oid,
+                    "opened_at": created_str,
+                    "closed_at": None,
+                    "execution_mode": "RECONCILED_ALPACA",
+                    "order_type": str(o.get("type", "limit")),
+                    "broker_status": "LIVE_PAPER_BRACKET_SENT",
+                    "ticker": str(o.get("symbol", "")).upper(),
+                    "market_regime": "RECONCILED",
+                    "technical_context_at_entry": {
+                        "entry_reference_price": fill_px,
+                        "limit_price_submitted": o.get("limit_price") or fill_px,
+                    },
+                    "risk_and_sizing": {
+                        "portfolio_equity_at_entry": 5000.0,
+                        "shares": qty_i,
+                        "capital_allocated": round(fill_px * qty_i, 2),
+                        "stop_loss_price": sl_eff,
+                        "take_profit_price": tp_eff,
+                        "risk_per_share": rps,
+                        "reward_per_share": rwps,
+                        "max_loss_with_commissions": round(rps * qty_i + 2.0, 2),
+                        "expected_net_profit": round(rwps * qty_i - 2.0, 2),
+                        "net_reward_risk_ratio": round((rwps * qty_i - 2.0) / max(0.01, rps * qty_i + 2.0), 2),
+                    },
+                    "lifecycle": {
+                        "state": "OPEN_OR_PENDING",
+                        "filled_avg_price": fill_px,
+                        "actual_entry_slippage_usd": 0.0,
+                        "exit_price": None,
+                        "exit_reason": None,
+                        "realized_pnl_usd": None,
+                        "realized_pnl_pct": None,
+                        "r_multiple_achieved": None,
+                        "exit_notified": True,
+                    },
+                    "strategy_params_version": self.strategy_params.get("version", 52),
+                    "ai_advice": None,
+                }
+                self.trades_cache.insert(0, imported_rec)
+                known_order_ids.add(oid)
+                updated_count += 1
+
+        if not self.trades_cache:
             return 0
 
         orders_by_id = {str(o.get("id")): o for o in alpaca_orders if o.get("id")}
@@ -783,7 +887,8 @@ class IndependentAuditAgent:
                         r_mult = round((exit_px - entry_px) / risk_per_share, 2) if risk_per_share > 0 else 0.0
 
                         lifecycle["state"] = "CLOSED"
-                        lifecycle["exit_notified"] = False
+                        if lifecycle.get("exit_notified") is not True:
+                            lifecycle["exit_notified"] = False
                         lifecycle["exit_price"] = exit_px
                         lifecycle["exit_reason"] = (
                             "TAKE_PROFIT_OCO_HIT" if "limit" in leg_type else "STOP_LOSS_OCO_HIT"
@@ -791,7 +896,11 @@ class IndependentAuditAgent:
                         lifecycle["realized_pnl_usd"] = pnl_usd
                         lifecycle["realized_pnl_pct"] = pnl_pct
                         lifecycle["r_multiple_achieved"] = r_mult
-                        trade["closed_at"] = datetime.now(timezone.utc).isoformat()
+                        trade["closed_at"] = str(
+                            leg.get("filled_at")
+                            or leg.get("updated_at")
+                            or datetime.now(timezone.utc).isoformat()
+                        )
                         updated_count += 1
 
                 if str(alp_ord.get("status", "")).lower() in ("canceled", "cancelled", "expired") and lifecycle.get("state") == "OPEN_OR_PENDING":
@@ -905,13 +1014,15 @@ class IndependentAuditAgent:
         Analiza críticamente todas las operaciones de la sesión (y el histórico reciente),
         identifica errores o debilidades cuantitativas y propone ajustes de parámetros.
         """
-        relevant_trades = (
+        session_specific_trades = (
             [t for t in self.trades_cache if t.get("session_id") == session_id]
             if session_id
-            else self.trades_cache[:50]
+            else []
         )
-        if not relevant_trades:
-            relevant_trades = self.trades_cache[:30]
+        session_closed_trades = [
+            t for t in session_specific_trades if t.get("lifecycle", {}).get("state") == "CLOSED"
+        ]
+        relevant_trades = session_specific_trades if session_specific_trades else self.trades_cache[:30]
 
         closed_trades = [
             t for t in relevant_trades if t.get("lifecycle", {}).get("state") == "CLOSED"
@@ -978,24 +1089,28 @@ class IndependentAuditAgent:
             if curr_stoch_bull > 18.0:
                 recommended_adjustments["stoch_bullish_oversold"] = max(15.0, round(curr_stoch_bull - 3.0, 1))
 
-        # 2. Evaluación de barridos de Stop Loss (Stop Loss demasiado ceñido)
+        # 2. Evaluación de barridos de Stop Loss (acotado estrictamente a <= 1.65x ATR para no romper nunca el 2:1)
         if total_closed >= 2 and len(losses) / total_closed > 0.60:
-            curr_atr_mult = float(self.strategy_params.get("atr_stop_loss_multiplier", 1.5))
-            new_atr_mult = round(min(2.2, curr_atr_mult + 0.2), 2)
+            curr_atr_mult = float(self.strategy_params.get("atr_stop_loss_multiplier", 1.50))
+            new_atr_mult = round(min(1.65, curr_atr_mult + 0.10), 2)
             critical_findings.append(
                 {
                     "severity": "HIGH",
                     "code": "HIGH_STOP_LOSS_SWEEP_RATE",
                     "title": f"Tasa de Stop Loss elevada ({len(losses)}/{total_closed} operaciones cerradas en pérdida)",
                     "analysis": (
-                        f"El Win Rate actual ({win_rate_pct}%) es inferior al mínimo necesario (~36%) para "
-                        f"rentabilizar un ratio Riesgo/Beneficio de 1:2. El Stop Loss a {curr_atr_mult}x ATR "
-                        "está siendo alcanzado por la volatilidad normal antes de que el rebote madure."
+                        f"El Win Rate histórico reciente ({win_rate_pct}%) exige máxima selectividad en entradas "
+                        f"y activación temprana del Guardián 50%/70%/85% con SL contenido ({curr_atr_mult}x ATR)."
                     ),
-                    "recommendation": f"Incrementar `atr_stop_loss_multiplier` de {curr_atr_mult} a {new_atr_mult}.",
+                    "recommendation": (
+                        f"Ajustar `atr_stop_loss_multiplier` de {curr_atr_mult} a {new_atr_mult} (tope estricto 1.65x)."
+                        if new_atr_mult > curr_atr_mult
+                        else "Mantener `atr_stop_loss_multiplier` dentro del tope defensivo (<= 1.65x ATR) sin ensanchar el riesgo."
+                    ),
                 }
             )
-            recommended_adjustments["atr_stop_loss_multiplier"] = new_atr_mult
+            if new_atr_mult > curr_atr_mult:
+                recommended_adjustments["atr_stop_loss_multiplier"] = new_atr_mult
 
         # 3. Evaluación crítica del Régimen Lateral vs Tendencial
         if len(lateral_trades) >= 2 and (len(lateral_losses) / len(lateral_trades)) >= 0.65:
@@ -1093,8 +1208,15 @@ class IndependentAuditAgent:
                 }
             )
 
+        # Prohibido auto-mutar parámetros en apagados de servidor o en sesiones donde no se cerró ninguna operación nueva
+        can_auto_apply = (
+            auto_apply_fixes
+            and bool(recommended_adjustments)
+            and stop_reason != "SERVER_SHUTDOWN"
+            and (session_id is None or len(session_closed_trades) > 0)
+        )
         applied_Params = None
-        if auto_apply_fixes and recommended_adjustments:
+        if can_auto_apply:
             applied_Params = self.save_strategy_params(
                 recommended_adjustments, updated_by="AUTO_AUDIT_CORRECTION"
             )
@@ -1828,10 +1950,12 @@ class IndependentAuditAgent:
                 regime_code = "NET_ZERO_SHIELD_RUNNER_MODE"
                 sl_net_zero = round(entry_px - (banked_defensive_profit_usd / qty), 2)
                 recommended_sl = round(max(curr_sl or 0.0, sl_net_zero), 2)
-                if curr_tp is not None and entry_px < curr_tp <= (sma_50 + 0.25) and curr_tp >= curr_px + 1.00:
-                    recommended_tp = round(curr_tp, 2)
+                # Solo recortar TP del runner si el SL ya garantiza riesgo cero (>= entrada) o mantiene >= 1.80:1
+                if curr_tp is not None and curr_tp > curr_px + 0.50:
+                    cand_tp = min(round(curr_tp, 2), structural_ceiling_tp) if recommended_sl >= entry_px else round(curr_tp, 2)
+                    recommended_tp = max(round(curr_px + 0.50, 2), cand_tp)
                 else:
-                    recommended_tp = structural_ceiling_tp
+                    recommended_tp = structural_ceiling_tp if recommended_sl >= entry_px else (curr_tp or round(entry_px + 2.0 * initial_risk_per_share, 2))
 
                 sl_diff = abs((curr_sl or 0.0) - recommended_sl)
                 tp_diff = abs((curr_tp or 0.0) - recommended_tp)

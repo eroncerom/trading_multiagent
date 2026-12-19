@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import type { CandleInterval } from "@/types/trading";
 
 export function useScannerStatus() {
   return useQuery({
@@ -27,10 +28,14 @@ export function useOpportunities() {
   });
 }
 
-export function useCandles(ticker: string | null, activeChart = false) {
+export function useCandles(
+  ticker: string | null,
+  activeChart = false,
+  interval: CandleInterval = "1d",
+) {
   return useQuery({
-    queryKey: ["candles", ticker],
-    queryFn: () => (ticker ? api.getCandles(ticker, 100) : null),
+    queryKey: ["candles", ticker, interval],
+    queryFn: () => (ticker ? api.getCandles(ticker, 100, interval) : null),
     enabled: !!ticker && activeChart,
     staleTime: 10000,
     refetchInterval: activeChart ? 10000 : false,

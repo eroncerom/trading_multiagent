@@ -7,6 +7,7 @@ import {
   ColorType,
   CandlestickSeries,
   LineSeries,
+  HistogramSeries,
 } from "lightweight-charts";
 import type { CandleData, SmaPoint } from "@/types/trading";
 
@@ -18,6 +19,10 @@ interface ChartProps {
   entryPrice?: number;
   stopLossPrice?: number;
   takeProfitPrice?: number;
+  supportPrice?: number | null;
+  supportTouches?: number;
+  resistancePrice?: number | null;
+  resistanceTouches?: number;
 }
 
 export function CandlestickBracketChart({
@@ -28,6 +33,10 @@ export function CandlestickBracketChart({
   entryPrice,
   stopLossPrice,
   takeProfitPrice,
+  supportPrice,
+  supportTouches,
+  resistancePrice,
+  resistanceTouches,
 }: ChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -56,11 +65,30 @@ export function CandlestickBracketChart({
       },
       rightPriceScale: {
         borderColor: "#E2E8F0",
-        scaleMargins: { top: 0.1, bottom: 0.1 },
+        scaleMargins: { top: 0.08, bottom: 0.24 },
       },
     });
 
     chartRef.current = chart;
+
+    // 0. Serie de Volumen de Negocio en el 20% inferior
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+    });
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.8, bottom: 0 },
+    });
+
+    if (candles && candles.length > 0) {
+      volumeSeries.setData(
+        candles.map((c) => ({
+          time: c.time as any,
+          value: c.volume ?? 0,
+          color: c.close >= c.open ? "rgba(5, 150, 105, 0.35)" : "rgba(225, 29, 72, 0.35)",
+        })),
+      );
+    }
 
     // 1. Serie de Velas Japonesas
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -128,7 +156,7 @@ export function CandlestickBracketChart({
         lineWidth: 2,
         lineStyle: 2,
         axisLabelVisible: true,
-        title: `TP (+2R) $${takeProfitPrice.toFixed(2)}`,
+        title: `TP $${takeProfitPrice.toFixed(2)}`,
       });
     }
 
@@ -139,7 +167,36 @@ export function CandlestickBracketChart({
         lineWidth: 2,
         lineStyle: 2,
         axisLabelVisible: true,
-        title: `SL (-1.8 ATR) $${stopLossPrice.toFixed(2)}`,
+        title: `SL $${stopLossPrice.toFixed(2)}`,
+      });
+    }
+
+    // 6. Zonas Estáticas de Soporte y Resistencia Chartista (Slide 8)
+    if (
+      supportPrice &&
+      (!stopLossPrice || Math.abs(supportPrice - stopLossPrice) / supportPrice > 0.004)
+    ) {
+      candleSeries.createPriceLine({
+        price: supportPrice,
+        color: "#0D9488",
+        lineWidth: 1,
+        lineStyle: 3,
+        axisLabelVisible: true,
+        title: `SOPORTE $${supportPrice.toFixed(2)}${supportTouches ? ` (${supportTouches}x)` : ""}`,
+      });
+    }
+
+    if (
+      resistancePrice &&
+      (!takeProfitPrice || Math.abs(resistancePrice - takeProfitPrice) / resistancePrice > 0.004)
+    ) {
+      candleSeries.createPriceLine({
+        price: resistancePrice,
+        color: "#D97706",
+        lineWidth: 1,
+        lineStyle: 3,
+        axisLabelVisible: true,
+        title: `RESISTENCIA $${resistancePrice.toFixed(2)}${resistanceTouches ? ` (${resistanceTouches}x)` : ""}`,
       });
     }
 
@@ -160,7 +217,19 @@ export function CandlestickBracketChart({
       window.removeEventListener("resize", handleResize);
       chart.remove();
     };
-  }, [candles, ema20Series, sma50Series, smaSeries, entryPrice, stopLossPrice, takeProfitPrice]);
+  }, [
+    candles,
+    ema20Series,
+    sma50Series,
+    smaSeries,
+    entryPrice,
+    stopLossPrice,
+    takeProfitPrice,
+    supportPrice,
+    supportTouches,
+    resistancePrice,
+    resistanceTouches,
+  ]);
 
   return (
     <div className="h-full w-full relative">
@@ -173,6 +242,10 @@ export function CandlestickBracketChart({
         <span className="flex items-center gap-1 text-violet-600">
           <span className="inline-block h-2 w-2 rounded-full bg-violet-500" />
           SMA 50 (Medio Plazo)
+        </span>
+        <span className="flex items-center gap-1 text-slate-600">
+          <span className="inline-block h-2 w-2 rounded-xs bg-emerald-500/50" />
+          Volumen
         </span>
         <span className="flex items-center gap-1 text-blue-600">
           <span className="inline-block h-2 w-2 rounded-full bg-blue-600" />

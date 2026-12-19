@@ -47,6 +47,10 @@ export function OneClickExecutionCard({
   const isTechApproved = tech?.verdict === "APPROVE";
   const isTechWatchlist = tech?.verdict === "WATCHLIST";
   const bestPattern = tech?.best_pattern;
+  const bearishPattern = tech?.bearish_pattern;
+  const dowTrend = tech?.dow_trend;
+  const srZones = tech?.support_resistance;
+  const candle1d = tech?.candlesticks_1d;
 
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-4 shadow-sm">
@@ -107,7 +111,7 @@ export function OneClickExecutionCard({
           <div className="flex items-center justify-between flex-wrap gap-1.5">
             <div className="flex items-center gap-1.5 flex-wrap">
               <ShieldCheck className="h-4 w-4 text-buy" />
-              <span className="text-xs font-bold text-ink">Agente Técnico Defensivo (1D + 1H)</span>
+              <span className="text-xs font-bold text-ink">Agente Técnico Chartista (Tendencia + S/R + Figuras + Velas)</span>
               <span
                 className={clsx(
                   "rounded-full px-2 py-0.5 text-[10px] font-bold uppercase",
@@ -118,9 +122,40 @@ export function OneClickExecutionCard({
               >
                 {tech.verdict} · {tech.confidence}%
               </span>
+              {dowTrend?.trend_label && (
+                <span
+                  className={clsx(
+                    "rounded-md px-2 py-0.5 text-[10px] font-bold border",
+                    dowTrend.trend_direction === "UPTREND" && "bg-emerald-50 border-emerald-200 text-emerald-700",
+                    dowTrend.trend_direction === "DOWNTREND" && "bg-rose-50 border-rose-200 text-rose-700",
+                    dowTrend.trend_direction !== "UPTREND" &&
+                      dowTrend.trend_direction !== "DOWNTREND" &&
+                      "bg-blue-50 border-blue-200 text-blue-700"
+                  )}
+                >
+                  {dowTrend.trend_label}
+                </span>
+              )}
               {bestPattern && (
                 <span className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
                   {bestPattern.label} ({bestPattern.status})
+                </span>
+              )}
+              {bearishPattern && (
+                <span className="rounded-md bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-bold text-sell">
+                  ⚠ {bearishPattern.label} ({bearishPattern.status})
+                </span>
+              )}
+              {candle1d?.primary_label && (
+                <span
+                  className={clsx(
+                    "rounded-md px-2 py-0.5 text-[10px] font-bold border",
+                    candle1d.bias === "BULLISH"
+                      ? "bg-teal-50 border-teal-200 text-teal-800"
+                      : "bg-rose-50 border-rose-200 text-sell"
+                  )}
+                >
+                  🕯 {candle1d.primary_label}
                 </span>
               )}
             </div>
@@ -138,6 +173,27 @@ export function OneClickExecutionCard({
             )}
           </div>
           <p className="text-[11px] font-medium text-ink-soft">{tech.headline}</p>
+          {(srZones?.nearest_support || srZones?.nearest_resistance) && (
+            <div className="flex flex-wrap gap-3 text-[11px] text-ink-soft num">
+              {srZones.nearest_support && (
+                <span>
+                  Soporte Clave:{" "}
+                  <strong className="text-teal-700">
+                    ${srZones.nearest_support.price.toFixed(2)} ({srZones.nearest_support.touches}x
+                    {srZones.nearest_support.polarity_flip ? " · polaridad R→S" : ""})
+                  </strong>
+                </span>
+              )}
+              {srZones.nearest_resistance && (
+                <span>
+                  Resistencia Clave:{" "}
+                  <strong className="text-amber-700">
+                    ${srZones.nearest_resistance.price.toFixed(2)} ({srZones.nearest_resistance.touches}x)
+                  </strong>
+                </span>
+              )}
+            </div>
+          )}
           {bestPattern && (
             <div className="flex flex-wrap gap-3 text-[11px] text-ink-soft num">
               <span>Neckline: <strong className="text-ink">${bestPattern.neckline.toFixed(2)}</strong></span>

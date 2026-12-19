@@ -63,5 +63,31 @@
     "trough_date": "2026-11-04",
     "mae_r": -1.09,
     "updated_at": "2026-11-05T20:48:30.376912+00:00"
+  },
+  "SPGI": {
+    "symbol": "SPGI",
+    "entry_price": 460.65,
+    "entry_date": "2026-11-17",
+    "peak_price": 481.19,
+    "peak_date": "2026-12-09",
+    "mfe_r": 0.89,
+    "mfe_total_usd": 20.54,
+    "trough_price": 432.66,
+    "trough_date": "2026-12-16",
+    "mae_r": -1.22,
+    "updated_at": "2026-12-16T14:32:31.723959+00:00"
+  },
+  "AAPL": {
+    "symbol": "AAPL",
+    "entry_price": 344.53,
+    "entry_date": "2026-10-17",
+    "peak_price": 359.5,
+    "peak_date": "2026-11-27",
+    "mfe_r": 4.51,
+    "mfe_total_usd": 14.97,
+    "trough_price": 340.56,
+    "trough_date": "2026-11-20",
+    "mae_r": -1.2,
+    "updated_at": "2026-12-03T23:44:01.580798+00:00"
   }
 }
