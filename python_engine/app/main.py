@@ -822,9 +822,11 @@ def evaluate_macro_regime_sync(
         "falling_knives_count": falling_knives,
     }
 
-    # Evaluación de régimen macro H4: SPY > SMA200_1D + cortafuegos de pánico intradía (-2.20%)
+    # Evaluación de régimen macro: cortafuegos de pánico intradía (-2.20%) y contexto de SMA200 sin bloquear rebotes alcistas
     spy_sma200_mode = bool(params.get("macro_spy_sma200_only", True))
     spy_above_sma200 = True
+    spy_sma200 = 0.0
+    spy_last_close = float(spy.get("price") or 0.0)
     if spy_sma200_mode:
         try:
             spy_daily_map = get_cached_daily_batch(["SPY"], ttl_seconds=300.0)
@@ -832,14 +834,28 @@ def evaluate_macro_regime_sync(
             if spy_df is not None and len(spy_df) >= 200:
                 spy_sma200 = float(spy_df["Close"].rolling(200).mean().iloc[-1])
                 spy_last_close = float(spy_df["Close"].iloc[-1])
-                spy_above_sma200 = bool(spy_last_close > spy_sma200)
+                spy_above_sma200 = bool(spy_last_close >= spy_sma200)
         except Exception:
             spy_above_sma200 = True
 
+    spy_below_sma200_weak = bool(
+        not spy_above_sma200
+        and spy["daily_change_pct"] < -0.35
+        and not spy["above_vwap"]
+    )
     if spy_sma200_mode:
         spy_panic = spy["daily_change_pct"] <= spy_thresh or spy["intraday_from_open_pct"] <= spy_thresh
-        spy_breach = (not spy_above_sma200) or spy_panic
-        qqq_breach = False
+        deep_bear_selloff = bool(
+            spy_sma200 > 0
+            and spy_last_close < (spy_sma200 * 0.95)
+            and spy["daily_change_pct"] <= -1.00
+            and not spy["above_vwap"]
+            and advancing_ratio < 0.30
+        )
+        spy_breach = bool(spy_panic or deep_bear_selloff)
+        qqq_breach = bool(
+            qqq["daily_change_pct"] <= qqq_thresh and qqq["intraday_from_open_pct"] <= -0.50 and not qqq["above_vwap"]
+        )
         vwap_breadth_breach = False
     else:
         spy_liquidation = (
@@ -894,6 +910,7 @@ def evaluate_macro_regime_sync(
         spy["effective_drop_pct"] <= caution_thresh
         or qqq["effective_drop_pct"] <= (caution_thresh * 1.5)
         or advancing_ratio < 0.35
+        or spy_below_sma200_weak
     ):
         status = "CAUTION"
         semaphore = "YELLOW"
