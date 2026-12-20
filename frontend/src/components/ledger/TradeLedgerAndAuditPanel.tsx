@@ -1,46 +1,116 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import {
   Activity,
   AlertOctagon,
   ArrowRight,
+  BarChart3,
   Check,
   CheckCircle2,
   Clock,
   Cpu,
+  Download,
   FileText,
   Layers,
+  LineChart,
+  Lock,
+  Play,
   Radar,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import { useAuditReports, useLiveAuditIntelligence } from "@/hooks/useTradingData";
+import { useAuditReports, useLatestBacktest, useLiveAuditIntelligence } from "@/hooks/useTradingData";
 import type { ActivePositionDiagnostic, LiveSummary } from "@/types/trading";
+
+export type LedgerTab = "ACTIVE" | "HISTORY" | "AUDIT" | "ANALYTICS";
 
 interface LedgerProps {
   summary: LiveSummary | undefined;
+  onSelectPosition?: (ticker: string) => void;
+  requestedTab?: { tab: LedgerTab; nonce: number } | null;
 }
 
-export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
+export function TradeLedgerAndAuditPanel({ summary, onSelectPosition, requestedTab }: LedgerProps) {
   const qc = useQueryClient();
-  const [tab, setTab] = useState<"ACTIVE" | "HISTORY" | "AUDIT">("ACTIVE");
+  const [tab, setTab] = useState<LedgerTab>("ACTIVE");
   const [auditSubView, setAuditSubView] = useState<"GUARDIAN" | "CLUSTERS" | "LOG">("GUARDIAN");
   const [confirmingDiag, setConfirmingDiag] = useState<ActivePositionDiagnostic | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [editingSymbol, setEditingSymbol] = useState<string | null>(null);
+  const [editSlInput, setEditSlInput] = useState<string>("");
+  const [editTpInput, setEditTpInput] = useState<string>("");
+  const [editError, setEditError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
 
   const activePositions = summary?.active_positions || [];
   const closedTrades = summary?.closed_trades || [];
   const auditQ = useAuditReports();
   const liveIntelQ = useLiveAuditIntelligence();
+  const backtestQ = useLatestBacktest(tab === "ANALYTICS");
+
+  const runBacktestMutation = useMutation({
+    mutationFn: () => api.runBacktest(),
+    onSuccess: (data) => {
+      qc.setQueryData(["latest-backtest"], data);
+    },
+  });
+
+  const handleExportCsv = () => {
+    if (!closedTrades.length) return;
+    const headers = [
+      "trade_id",
+      "ticker",
+      "shares",
+      "entry_price",
+      "exit_price",
+      "exit_reason",
+      "opened_at",
+      "closed_at",
+      "realized_pnl_usd",
+      "realized_pnl_pct",
+      "execution_mode",
+    ];
+    const rows = closedTrades.map((t) =>
+      [
+        t.trade_id,
+        t.ticker,
+        t.shares,
+        t.entry_price,
+        t.exit_price,
+        t.exit_reason,
+        t.opened_at,
+        t.closed_at,
+        t.realized_pnl_usd,
+        t.realized_pnl_pct,
+        t.execution_mode,
+      ]
+        .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
+        .join(","),
+    );
+    const csv = [headers.join(","), ...rows].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `quant_trades_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const liveIntel = liveIntelQ.data;
   const sub11 = liveIntel?.subagent_11_cluster_audit;
@@ -92,6 +162,23 @@ export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["live-audit-intelligence"] });
       qc.invalidateQueries({ queryKey: ["live-summary"] });
+    },
+  });
+
+  const quickAdjustLevelsMutation = useMutation({
+    mutationFn: (vars: { ticker: string; stop_loss_price?: number | null; take_profit_price?: number | null }) =>
+      api.adjustPositionLevels(vars.ticker, {
+        stop_loss_price: vars.stop_loss_price,
+        take_profit_price: vars.take_profit_price,
+      }),
+    onSuccess: () => {
+      setEditingSymbol(null);
+      setEditError(null);
+      qc.invalidateQueries({ queryKey: ["live-summary"] });
+      qc.invalidateQueries({ queryKey: ["live-audit-intelligence"] });
+    },
+    onError: (err: unknown) => {
+      setEditError(err instanceof Error ? err.message : "Error ajustando niveles OCO en Alpaca.");
     },
   });
 
@@ -170,6 +257,20 @@ export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
             <span className="h-2 w-2 rounded-full bg-buy" />
           )}
         </button>
+
+        <button
+          onClick={() => setTab("ANALYTICS")}
+          className={clsx(
+            "flex items-center gap-1 rounded-t-lg px-2.5 py-2 transition-colors border-b-2",
+            tab === "ANALYTICS"
+              ? "border-scan bg-white text-scan font-bold shadow-sm"
+              : "border-transparent text-ink-soft hover:text-ink"
+          )}
+          title="Tear Sheet en vivo, Backtest 3 Años y Exportación CSV"
+        >
+          <BarChart3 className="h-3.5 w-3.5" />
+          <span>Analítica</span>
+        </button>
       </div>
 
       {/* Contenido de la Pestaña */}
@@ -181,21 +282,34 @@ export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
                 const isProfitable = p.unrealized_pl >= 0;
                 const progress = p.sl_to_tp_progress_pct ?? 50;
                 const diag = posDiagBySymbol[p.symbol];
+                const bePlusSl = Number((p.avg_entry_price + 5.0 / Math.max(1, p.qty)).toFixed(2));
+                const canMoveToBePlus =
+                  p.current_price > bePlusSl + 0.05 &&
+                  (p.stop_loss_price === null || p.stop_loss_price < bePlusSl - 0.04);
+                const isEditing = editingSymbol === p.symbol;
 
                 return (
                   <div
                     key={p.symbol}
                     className="flex flex-col gap-2 rounded-lg border border-line bg-slate-50/50 p-3 text-xs"
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-bold text-sm text-ink">{p.symbol}</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onSelectPosition?.(p.symbol)}
+                        className="group flex items-center gap-1.5 text-left cursor-pointer"
+                        title={`Abrir gráfico OCO en vivo de ${p.symbol}`}
+                      >
+                        <span className="font-bold text-sm text-ink group-hover:text-scan transition-colors">
+                          {p.symbol}
+                        </span>
+                        <LineChart className="h-3.5 w-3.5 text-slate-400 group-hover:text-scan transition-colors" />
                         <span className="num text-ink-soft">
                           {p.qty} acc @ ${p.avg_entry_price.toFixed(2)}
                         </span>
-                      </div>
+                      </button>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5">
                         <span
                           className={clsx(
                             "num font-bold",
@@ -216,6 +330,103 @@ export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
                         </button>
                       </div>
                     </div>
+
+                    {/* Barra rápida de acciones OCO (1-Clic Breakeven+ y Edición SL/TP) */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!canMoveToBePlus || quickAdjustLevelsMutation.isPending}
+                        onClick={() => {
+                          setEditError(null);
+                          quickAdjustLevelsMutation.mutate({
+                            ticker: p.symbol,
+                            stop_loss_price: bePlusSl,
+                            take_profit_price: p.take_profit_price,
+                          });
+                        }}
+                        title={
+                          canMoveToBePlus
+                            ? `Subir Stop Loss en Alpaca a Breakeven+ ($${bePlusSl.toFixed(2)})`
+                            : `Disponible cuando el precio supere $${(bePlusSl + 0.05).toFixed(2)} y el SL siga por debajo`
+                        }
+                        className="flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50/80 px-2 py-0.5 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Lock className="h-2.5 w-2.5" /> Breakeven+ (${bePlusSl.toFixed(2)})
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditing) {
+                            setEditingSymbol(null);
+                            setEditError(null);
+                          } else {
+                            setEditingSymbol(p.symbol);
+                            setEditSlInput(p.stop_loss_price ? p.stop_loss_price.toFixed(2) : "");
+                            setEditTpInput(p.take_profit_price ? p.take_profit_price.toFixed(2) : "");
+                            setEditError(null);
+                          }
+                        }}
+                        className="flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-ink-soft hover:border-scan hover:text-scan transition-colors cursor-pointer"
+                      >
+                        <SlidersHorizontal className="h-2.5 w-2.5" /> {isEditing ? "Cancelar" : "Editar SL/TP"}
+                      </button>
+                    </div>
+
+                    {isEditing && (
+                      <div className="flex flex-col gap-1.5 rounded-md border border-blue-200 bg-blue-50/40 p-2 text-[11px]">
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="flex flex-col gap-0.5">
+                            <span className="text-[10px] font-semibold text-sell">Stop Loss ($)</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={editSlInput}
+                              onChange={(e) => setEditSlInput(e.target.value)}
+                              className="num rounded border border-slate-300 bg-white px-2 py-1 text-xs text-ink"
+                            />
+                          </label>
+                          <label className="flex flex-col gap-0.5">
+                            <span className="text-[10px] font-semibold text-buy">Take Profit ($)</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={editTpInput}
+                              onChange={(e) => setEditTpInput(e.target.value)}
+                              className="num rounded border border-slate-300 bg-white px-2 py-1 text-xs text-ink"
+                            />
+                          </label>
+                        </div>
+                        {editError && (
+                          <div className="rounded bg-rose-50 px-2 py-1 text-[10px] font-medium text-rose-700 border border-rose-200">
+                            {editError}
+                          </div>
+                        )}
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={quickAdjustLevelsMutation.isPending}
+                            onClick={() => {
+                              const parsedSl = editSlInput.trim() ? Number(editSlInput) : null;
+                              const parsedTp = editTpInput.trim() ? Number(editTpInput) : null;
+                              if ((parsedSl !== null && isNaN(parsedSl)) || (parsedTp !== null && isNaN(parsedTp))) {
+                                setEditError("Introduce precios numéricos válidos.");
+                                return;
+                              }
+                              setEditError(null);
+                              quickAdjustLevelsMutation.mutate({
+                                ticker: p.symbol,
+                                stop_loss_price: parsedSl,
+                                take_profit_price: parsedTp,
+                              });
+                            }}
+                            className="flex items-center gap-1 rounded bg-scan px-2.5 py-1 text-[10px] font-bold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" /> Aplicar OCO en Alpaca
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Termómetro Horizontal: SL [Rojo] <--- ● ---> TP [Verde] */}
                     <div className="flex flex-col gap-1">
@@ -896,6 +1107,176 @@ export function TradeLedgerAndAuditPanel({ summary }: LedgerProps) {
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {tab === "ANALYTICS" && (
+          <div className="flex flex-col gap-3 text-xs">
+            {/* 1. Tear Sheet en Vivo + Exportación CSV */}
+            <div className="rounded-lg border border-line bg-slate-50/50 p-3 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-bold text-ink">
+                  <BarChart3 className="h-4 w-4 text-scan" />
+                  <span>Tear Sheet en Vivo</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  disabled={!closedTrades.length}
+                  className="flex items-center gap-1 rounded border border-line bg-white px-2 py-1 text-[10px] font-bold text-ink hover:border-scan hover:text-scan disabled:opacity-40 cursor-pointer"
+                  title="Descargar historial de operaciones cerradas en CSV"
+                >
+                  <Download className="h-3 w-3" /> Exportar CSV
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-md border border-line bg-white p-2">
+                  <div className="text-[10px] text-ink-soft font-semibold">PnL Neto Realizado</div>
+                  <div
+                    className={clsx(
+                      "num text-sm font-bold mt-0.5",
+                      (summary?.performance?.net_realized_pnl_usd ?? 0) >= 0 ? "text-buy" : "text-sell",
+                    )}
+                  >
+                    {(summary?.performance?.net_realized_pnl_usd ?? 0) >= 0 ? "+" : ""}$
+                    {(summary?.performance?.net_realized_pnl_usd ?? 0).toFixed(2)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-line bg-white p-2">
+                  <div className="text-[10px] text-ink-soft font-semibold">Win Rate / Trades</div>
+                  <div className="num text-sm font-bold text-ink mt-0.5">
+                    {summary?.performance?.win_rate_pct != null ? `${summary.performance.win_rate_pct}%` : "—"}{" "}
+                    <span className="text-[10px] font-normal text-ink-soft">
+                      ({summary?.performance?.total_closed_trades ?? 0} cerr.)
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-md border border-line bg-white p-2">
+                  <div className="text-[10px] text-ink-soft font-semibold">Profit Factor</div>
+                  <div className="num text-sm font-bold text-ink mt-0.5">
+                    {summary?.performance?.profit_factor != null ? summary.performance.profit_factor : "—"}
+                  </div>
+                </div>
+                <div className="rounded-md border border-line bg-white p-2">
+                  <div className="text-[10px] text-ink-soft font-semibold">Expectancy (R Medio)</div>
+                  <div
+                    className={clsx(
+                      "num text-sm font-bold mt-0.5",
+                      (summary?.performance?.avg_rr_ratio ?? 0) >= 0 ? "text-buy" : "text-sell",
+                    )}
+                  >
+                    {summary?.performance?.avg_rr_ratio != null
+                      ? `${summary.performance.avg_rr_ratio >= 0 ? "+" : ""}${summary.performance.avg_rr_ratio}R`
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 2. Explorador de Backtest 3 Años (Full Auto) */}
+            <div className="rounded-lg border border-line bg-slate-50/50 p-3 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-ink">
+                  <Activity className="h-4 w-4 text-emerald-600" />
+                  <span>Backtest Cuantitativo 3A</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => runBacktestMutation.mutate()}
+                  disabled={runBacktestMutation.isPending}
+                  className="flex items-center gap-1 rounded bg-scan px-2.5 py-1 text-[10px] font-bold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {runBacktestMutation.isPending ? (
+                    <RefreshCw className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  {runBacktestMutation.isPending ? "Simulando..." : "Ejecutar Backtest"}
+                </button>
+              </div>
+
+              {backtestQ.isLoading ? (
+                <div className="py-4 text-center text-[11px] text-ink-soft">Cargando informe de backtest...</div>
+              ) : backtestQ.data?.summary ? (
+                <>
+                  <div className="grid grid-cols-3 gap-1.5 text-center">
+                    <div className="rounded border border-line bg-white p-1.5">
+                      <div className="text-[9.5px] text-ink-soft font-semibold">Retorno 3A</div>
+                      <div
+                        className={clsx(
+                          "num text-xs font-bold",
+                          backtestQ.data.summary.total_return_pct >= 0 ? "text-buy" : "text-sell",
+                        )}
+                      >
+                        {backtestQ.data.summary.total_return_pct >= 0 ? "+" : ""}
+                        {backtestQ.data.summary.total_return_pct}%
+                      </div>
+                    </div>
+                    <div className="rounded border border-line bg-white p-1.5">
+                      <div className="text-[9.5px] text-ink-soft font-semibold">Max DD</div>
+                      <div className="num text-xs font-bold text-sell">
+                        -{backtestQ.data.summary.max_drawdown_pct}%
+                      </div>
+                    </div>
+                    <div className="rounded border border-line bg-white p-1.5">
+                      <div className="text-[9.5px] text-ink-soft font-semibold">Win Rate</div>
+                      <div className="num text-xs font-bold text-ink">
+                        {backtestQ.data.summary.win_rate_pct}% ({backtestQ.data.summary.total_closed_trades})
+                      </div>
+                    </div>
+                  </div>
+
+                  {backtestQ.data.exit_reasons && Object.keys(backtestQ.data.exit_reasons).length > 0 && (
+                    <div className="rounded border border-line bg-white p-2">
+                      <div className="text-[10px] font-bold uppercase text-ink-soft mb-1">Motivos de Salida</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(backtestQ.data.exit_reasons).map(([reason, count]) => (
+                          <span
+                            key={reason}
+                            className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink"
+                          >
+                            {reason}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {backtestQ.data.cluster_breakdown && Object.keys(backtestQ.data.cluster_breakdown).length > 0 && (
+                    <div className="rounded border border-line bg-white p-2">
+                      <div className="text-[10px] font-bold uppercase text-ink-soft mb-1.5">
+                        Rendimiento por Clúster
+                      </div>
+                      <div className="flex flex-col gap-1 max-h-40 overflow-y-auto">
+                        {Object.entries(backtestQ.data.cluster_breakdown)
+                          .sort((a, b) => b[1].pnl - a[1].pnl)
+                          .map(([cid, st]) => (
+                            <div
+                              key={cid}
+                              className="flex items-center justify-between text-[10.5px] border-b border-line/40 pb-1 last:border-0"
+                            >
+                              <span className="font-semibold text-ink truncate pr-2">{cid}</span>
+                              <span className="num shrink-0 font-bold">
+                                <span className="text-ink-soft font-normal mr-1.5">
+                                  {st.wins}/{st.trades} ({st.win_rate_pct}%)
+                                </span>
+                                <span className={st.pnl >= 0 ? "text-buy" : "text-sell"}>
+                                  {st.pnl >= 0 ? "+" : ""}${st.pnl.toFixed(2)}
+                                </span>
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="py-4 text-center text-[11px] text-ink-soft">
+                  Sin informe de backtest todavía. Pulsa &ldquo;Ejecutar Backtest&rdquo; para lanzar la simulación de 3 años.
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

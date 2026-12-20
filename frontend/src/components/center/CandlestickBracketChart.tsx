@@ -10,6 +10,13 @@ import {
   HistogramSeries,
 } from "lightweight-charts";
 import type { CandleData, SmaPoint } from "@/types/trading";
+import { useDeskTheme } from "@/hooks/useDeskTheme";
+
+interface GuardianStepsOverlay {
+  stage1Be?: number;
+  stage2Trail?: number;
+  stage3NearTp?: number;
+}
 
 interface ChartProps {
   candles: CandleData[];
@@ -19,6 +26,8 @@ interface ChartProps {
   entryPrice?: number;
   stopLossPrice?: number;
   takeProfitPrice?: number;
+  isLivePosition?: boolean;
+  guardianSteps?: GuardianStepsOverlay;
   supportPrice?: number | null;
   supportTouches?: number;
   resistancePrice?: number | null;
@@ -33,11 +42,14 @@ export function CandlestickBracketChart({
   entryPrice,
   stopLossPrice,
   takeProfitPrice,
+  isLivePosition = false,
+  guardianSteps,
   supportPrice,
   supportTouches,
   resistancePrice,
   resistanceTouches,
 }: ChartProps) {
+  const { isDark } = useDeskTheme();
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
 
@@ -46,25 +58,25 @@ export function CandlestickBracketChart({
 
     const chart = createChart(chartContainerRef.current, {
       layout: {
-        background: { type: ColorType.Solid, color: "#FFFFFF" },
-        textColor: "#475569",
+        background: { type: ColorType.Solid, color: isDark ? "#111827" : "#FFFFFF" },
+        textColor: isDark ? "#94A3B8" : "#475569",
         fontFamily: "var(--font-jetbrains), monospace",
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: "#F1F5F9" },
-        horzLines: { color: "#F1F5F9" },
+        vertLines: { color: isDark ? "#1E293B" : "#F1F5F9" },
+        horzLines: { color: isDark ? "#1E293B" : "#F1F5F9" },
       },
       crosshair: {
-        vertLine: { color: "#94A3B8", width: 1, style: 3 },
-        horzLine: { color: "#94A3B8", width: 1, style: 3 },
+        vertLine: { color: isDark ? "#64748B" : "#94A3B8", width: 1, style: 3 },
+        horzLine: { color: isDark ? "#64748B" : "#94A3B8", width: 1, style: 3 },
       },
       timeScale: {
-        borderColor: "#E2E8F0",
+        borderColor: isDark ? "#334155" : "#E2E8F0",
         timeVisible: true,
       },
       rightPriceScale: {
-        borderColor: "#E2E8F0",
+        borderColor: isDark ? "#334155" : "#E2E8F0",
         scaleMargins: { top: 0.08, bottom: 0.24 },
       },
     });
@@ -145,7 +157,7 @@ export function CandlestickBracketChart({
         lineWidth: 2,
         lineStyle: 0,
         axisLabelVisible: true,
-        title: `ENTRADA $${entryPrice.toFixed(2)}`,
+        title: `${isLivePosition ? "ENTRADA REAL" : "ENTRADA"} $${entryPrice.toFixed(2)}`,
       });
     }
 
@@ -156,7 +168,7 @@ export function CandlestickBracketChart({
         lineWidth: 2,
         lineStyle: 2,
         axisLabelVisible: true,
-        title: `TP $${takeProfitPrice.toFixed(2)}`,
+        title: `${isLivePosition ? "TP VIVO" : "TP"} $${takeProfitPrice.toFixed(2)}`,
       });
     }
 
@@ -167,7 +179,39 @@ export function CandlestickBracketChart({
         lineWidth: 2,
         lineStyle: 2,
         axisLabelVisible: true,
-        title: `SL $${stopLossPrice.toFixed(2)}`,
+        title: `${isLivePosition ? "SL VIVO" : "SL"} $${stopLossPrice.toFixed(2)}`,
+      });
+    }
+
+    // 5B. Escalones del Guardián 24/7 (50% BE+ / 70% Trail / 85% Casi-TP) para posiciones abiertas
+    if (guardianSteps?.stage1Be) {
+      candleSeries.createPriceLine({
+        price: guardianSteps.stage1Be,
+        color: "#0EA5E9",
+        lineWidth: 1,
+        lineStyle: 3,
+        axisLabelVisible: true,
+        title: `50% BE+ $${guardianSteps.stage1Be.toFixed(2)}`,
+      });
+    }
+    if (guardianSteps?.stage2Trail) {
+      candleSeries.createPriceLine({
+        price: guardianSteps.stage2Trail,
+        color: "#10B981",
+        lineWidth: 1,
+        lineStyle: 3,
+        axisLabelVisible: false,
+        title: `70% TRAIL $${guardianSteps.stage2Trail.toFixed(2)}`,
+      });
+    }
+    if (guardianSteps?.stage3NearTp) {
+      candleSeries.createPriceLine({
+        price: guardianSteps.stage3NearTp,
+        color: "#047857",
+        lineWidth: 1,
+        lineStyle: 3,
+        axisLabelVisible: false,
+        title: `85% CASI-TP $${guardianSteps.stage3NearTp.toFixed(2)}`,
       });
     }
 
@@ -225,6 +269,11 @@ export function CandlestickBracketChart({
     entryPrice,
     stopLossPrice,
     takeProfitPrice,
+    isLivePosition,
+    isDark,
+    guardianSteps?.stage1Be,
+    guardianSteps?.stage2Trail,
+    guardianSteps?.stage3NearTp,
     supportPrice,
     supportTouches,
     resistancePrice,

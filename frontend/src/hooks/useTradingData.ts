@@ -8,7 +8,8 @@ export function useScannerStatus() {
   return useQuery({
     queryKey: ["scanner-status"],
     queryFn: api.scannerStatus,
-    refetchInterval: 2000,
+    // /ws/live empuja snapshots cada 2s; polling HTTP cada 12s solo como respaldo resiliente
+    refetchInterval: 12000,
   });
 }
 
@@ -16,7 +17,7 @@ export function useLiveSummary() {
   return useQuery({
     queryKey: ["live-summary"],
     queryFn: api.liveSummary,
-    refetchInterval: 3000,
+    refetchInterval: 5000,
   });
 }
 
@@ -24,7 +25,8 @@ export function useOpportunities() {
   return useQuery({
     queryKey: ["opportunities"],
     queryFn: api.listOpportunities,
-    refetchInterval: 2500,
+    // /ws/live mantiene oportunidades y market_watch en vivo; polling 12s como fallback
+    refetchInterval: 12000,
   });
 }
 
@@ -56,5 +58,15 @@ export function useLiveAuditIntelligence() {
     queryKey: ["live-audit-intelligence"],
     queryFn: api.getLiveAuditIntelligence,
     refetchInterval: 8000,
+  });
+}
+
+export function useLatestBacktest(enabled = true) {
+  return useQuery({
+    queryKey: ["latest-backtest"],
+    queryFn: api.getLatestBacktest,
+    enabled,
+    staleTime: 60000,
+    retry: false,
   });
 }

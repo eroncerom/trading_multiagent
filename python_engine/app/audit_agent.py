@@ -168,6 +168,8 @@ DEFAULT_STRATEGY_PARAMS: dict[str, Any] = {
     "use_adaptive_allocation_cap": False,
     "max_position_allocation_pct": 0.25,
     "max_concurrent_positions": 6,
+    "max_positions_per_cluster": 3,
+    "earnings_blackout_hours": 48,
     "virtual_portfolio_base": 5000.0,
     "commission_per_order": 1.0,
     "max_comm_ratio": 0.25,

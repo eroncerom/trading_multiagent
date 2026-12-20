@@ -293,6 +293,16 @@ export interface AiAdvice {
   requested_at?: string;
 }
 
+export interface EarningsGuardInfo {
+  checked: boolean;
+  next_earnings_date: string | null;
+  hours_to_earnings: number | null;
+  days_to_earnings: number | null;
+  blackout_active: boolean;
+  blackout_hours: number;
+  reason: string | null;
+}
+
 export interface OpportunityItem {
   opportunity_id: string;
   ticker: string;
@@ -349,6 +359,7 @@ export interface OpportunityItem {
   ai_advice?: AiAdvice;
   technical_analysis?: TechnicalAnalysisInfo;
   dual_gate?: DualGateInfo;
+  earnings_info?: EarningsGuardInfo | null;
 }
 
 export type CandleInterval = "5m" | "15m" | "1h" | "1d";
@@ -410,12 +421,54 @@ export interface CandleResponse {
     financial_metrics?: OpportunityItem["financial_metrics"];
   };
   technical_analysis?: TechnicalAnalysisInfo | null;
+  earnings_info?: EarningsGuardInfo | null;
   generated_at?: string;
 }
 
 export interface StartEngineRequest {
   execution_mode: "MANUAL" | "FULL_AUTO";
   session_duration_minutes: number | null;
+}
+
+export interface BacktestReport {
+  summary?: {
+    initial_capital_usd: number;
+    final_equity_usd: number;
+    net_profit_usd: number;
+    total_return_pct: number;
+    total_closed_trades: number;
+    winning_trades: number;
+    losing_trades: number;
+    win_rate_pct: number;
+    profit_factor: number;
+    max_drawdown_usd: number;
+    max_drawdown_pct: number;
+    avg_trade_pnl_usd: number;
+    avg_r_multiple: number;
+    macro_vetoed_days?: number;
+    macro_vetoed_signals?: number;
+  };
+  exit_reasons?: Record<string, number>;
+  cluster_breakdown?: Record<
+    string,
+    {
+      trades: number;
+      wins: number;
+      losses?: number;
+      pnl: number;
+      win_rate_pct: number;
+    }
+  >;
+  archetype_breakdown?: Record<
+    string,
+    {
+      trades: number;
+      wins: number;
+      losses: number;
+      pnl: number;
+      win_rate_pct: number;
+    }
+  >;
 }
 
 export interface CopilotMessage {

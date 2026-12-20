@@ -1061,6 +1061,7 @@ class TestThreeTricksMotor(unittest.TestCase):
             fake_opps = [
                 {
                     "ticker": f"TK{i}",
+                    "cluster_id": f"CLUSTER_SLOT_TEST_{i % 4}",
                     "entry_price": 100.0,
                     "stop_loss_price": 95.0,
                     "take_profit_price": 110.0,
@@ -1087,6 +1088,7 @@ class TestThreeTricksMotor(unittest.TestCase):
                     "broker_order_structure": {"symbol": req.ticker, "qty": req.shares},
                 }
 
+            no_earnings_mock = {"checked": True, "next_earnings_date": None, "hours_to_earnings": None, "days_to_earnings": None, "blackout_active": False, "blackout_hours": 48.0, "reason": None}
             # Caso A: Sábado mercado cerrado -> 0 órdenes
             with patch.object(main_mod, "run_market_scan_sync", return_value=([dict(o) for o in fake_opps], [])), \
                  patch.object(main_mod, "_get_ny_market_session_state", return_value=st_sat), \
@@ -1094,6 +1096,7 @@ class TestThreeTricksMotor(unittest.TestCase):
                  patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value={"orders": []})), \
                  patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": False, "buying_power": 5000.0}), \
                  patch.object(main_mod, "_run_auto_position_guardian_cycle", new=AsyncMock(return_value=[])), \
+                 patch.object(main_mod, "get_earnings_guard_info", return_value=no_earnings_mock), \
                  patch.object(main_mod, "submit_bracket_order_sync", side_effect=_fake_submit), \
                  patch.object(main_mod.zero_loss_signal_bus, "emit_signal", new=AsyncMock(return_value=True)), \
                  patch.object(main_mod.audit_agent, "record_trade_execution", return_value={}), \
@@ -1122,6 +1125,7 @@ class TestThreeTricksMotor(unittest.TestCase):
                  patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value=open_orders_mock)), \
                  patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": True, "buying_power": 100000.0}), \
                  patch.object(main_mod, "_run_auto_position_guardian_cycle", new=AsyncMock(return_value=[])), \
+                 patch.object(main_mod, "get_earnings_guard_info", return_value=no_earnings_mock), \
                  patch.object(main_mod, "submit_bracket_order_sync", side_effect=_fake_submit), \
                  patch.object(main_mod.zero_loss_signal_bus, "emit_signal", new=AsyncMock(return_value=True)), \
                  patch.object(main_mod.zero_loss_signal_bus, "mark_executed", return_value=True), \
@@ -1149,6 +1153,356 @@ class TestThreeTricksMotor(unittest.TestCase):
             self.assertEqual(main_mod._MACRO_REGIME_STATE["last_lockdown_triggered_at"], 12345.0)
             main_mod.scanner_worker.active_opportunities.pop("NVDA", None)
             main_mod._MACRO_REGIME_STATE["last_lockdown_triggered_at"] = 0.0
+
+    def test_16_earnings_blackout_shield_and_cluster_cap_3(self):
+        import asyncio
+        import importlib
+        import sys
+        import types
+        from datetime import timedelta
+        from unittest.mock import AsyncMock, patch
+        from earnings_guard import evaluate_earnings_blackout
+
+        ref_now = datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)
+        # 1. Evaluación determinista de ventana <48h vs >48h
+        res_24h = evaluate_earnings_blackout(ref_now + timedelta(hours=24), blackout_hours=48.0, now_utc=ref_now)
+        self.assertTrue(res_24h["blackout_active"])
+        self.assertIn("Escudo Earnings", res_24h["reason"])
+
+        res_72h = evaluate_earnings_blackout(ref_now + timedelta(hours=72), blackout_hours=48.0, now_utc=ref_now)
+        self.assertFalse(res_72h["blackout_active"])
+
+        # 2. FULL_AUTO: veto Earnings (<48h) + tope estricto de 3 posiciones por clúster
+        stub_mods: dict[str, Any] = {}
+        if "fastapi" not in sys.modules:
+            try:
+                import fastapi  # noqa: F401
+            except ImportError:
+                fake_fa = types.ModuleType("fastapi")
+                class _FakeFastAPI:
+                    def __init__(self, *a, **kw): pass
+                    def add_middleware(self, *a, **kw): pass
+                    def _dec(self, *a, **kw): return lambda fn: fn
+                    get = post = put = delete = websocket = _dec
+                fake_fa.FastAPI = _FakeFastAPI
+                fake_fa.HTTPException = Exception
+                fake_fa.Query = lambda default=None, **kw: default
+                fake_fa.WebSocket = object
+                fake_fa.WebSocketDisconnect = Exception
+                fake_cors = types.ModuleType("fastapi.middleware.cors")
+                fake_cors.CORSMiddleware = object
+                fake_resp = types.ModuleType("fastapi.responses")
+                fake_resp.JSONResponse = lambda **kw: kw
+                stub_mods.update({
+                    "fastapi": fake_fa,
+                    "fastapi.middleware": types.ModuleType("fastapi.middleware"),
+                    "fastapi.middleware.cors": fake_cors,
+                    "fastapi.responses": fake_resp,
+                })
+        if "ta" not in sys.modules:
+            try:
+                import ta  # noqa: F401
+            except ImportError:
+                stub_mods["ta"] = types.ModuleType("ta")
+                m_mom = types.ModuleType("ta.momentum")
+                m_mom.RSIIndicator = m_mom.StochasticOscillator = object
+                m_tr = types.ModuleType("ta.trend")
+                m_tr.ADXIndicator = m_tr.EMAIndicator = m_tr.SMAIndicator = object
+                m_vol = types.ModuleType("ta.volatility")
+                m_vol.AverageTrueRange = object
+                stub_mods.update({"ta.momentum": m_mom, "ta.trend": m_tr, "ta.volatility": m_vol})
+
+        with patch.dict(sys.modules, stub_mods):
+            main_mod = importlib.import_module("main")
+            st_ok = main_mod._get_ny_market_session_state(15, now_utc=ref_now, use_alpaca_clock=False)
+
+            # Ya hay 2 posiciones en TECH_GROWTH_A (NVDA, AAPL).
+            # Llegan 4 oportunidades: MSFT (earnings <48h -> vetada), AMZN (3ª en TECH_GROWTH_A -> pasa),
+            # META (4ª en TECH_GROWTH_A -> bloqueada por tope 3/clúster), JPM (1ª en FINANCE_CONSUMER_A -> pasa).
+            opps = [
+                {
+                    "ticker": tk,
+                    "cluster_id": cl,
+                    "entry_price": 100.0,
+                    "stop_loss_price": 95.0,
+                    "take_profit_price": 110.0,
+                    "atr_14": 3.0,
+                    "quant_score": 88,
+                    "detected_at": ref_now.isoformat(),
+                    "technical_analysis": {"status": "DONE", "verdict": "APPROVE", "confidence": 86, "trend_ok": True},
+                }
+                for tk, cl in [
+                    ("MSFT", "TECH_GROWTH_A"),
+                    ("AMZN", "TECH_GROWTH_A"),
+                    ("META", "TECH_GROWTH_A"),
+                    ("JPM", "FINANCE_CONSUMER_A"),
+                ]
+            ]
+
+            worker = main_mod.AutonomousScannerWorker()
+            worker.execution_mode = "FULL_AUTO"
+            worker.portfolio_value = 5000.0
+            worker.auto_sync_alpaca_equity = False
+
+            submitted: list[str] = []
+
+            def _fake_submit(req):
+                submitted.append(req.ticker)
+                return {
+                    "status": "LIVE_PAPER_BRACKET_SENT",
+                    "order_id": f"oid-{req.ticker}",
+                    "broker_order_structure": {"symbol": req.ticker, "qty": req.shares},
+                }
+
+            def _fake_earnings(tk, hours=48.0):
+                if tk == "MSFT":
+                    return res_24h
+                return res_72h
+
+            open_pos_mock = {
+                "positions": [
+                    {"symbol": "NVDA", "market_value": 800.0},
+                    {"symbol": "AAPL", "market_value": 800.0},
+                ]
+            }
+
+            with patch.object(main_mod, "run_market_scan_sync", return_value=(opps, [])), \
+                 patch.object(main_mod, "_get_ny_market_session_state", return_value=st_ok), \
+                 patch.object(main_mod, "get_alpaca_positions", new=AsyncMock(return_value=open_pos_mock)), \
+                 patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value={"orders": []})), \
+                 patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": True, "buying_power": 100000.0}), \
+                 patch.object(main_mod, "_run_auto_position_guardian_cycle", new=AsyncMock(return_value=[])), \
+                 patch.object(main_mod, "get_earnings_guard_info", side_effect=_fake_earnings), \
+                 patch.object(main_mod, "submit_bracket_order_sync", side_effect=_fake_submit), \
+                 patch.object(main_mod.zero_loss_signal_bus, "emit_signal", new=AsyncMock(return_value=True)), \
+                 patch.object(main_mod.zero_loss_signal_bus, "mark_executed", return_value=True), \
+                 patch.object(main_mod.audit_agent, "record_trade_execution", return_value={}), \
+                 patch.object(worker, "request_advice", new=AsyncMock(return_value={"status": "DONE", "verdict": "APPROVE", "hard_catalyst_risk": False})), \
+                 patch.object(worker, "_has_open_exposure_in_ticker", return_value=False):
+                asyncio.run(worker.execute_single_pass())
+
+            self.assertEqual(submitted, ["AMZN", "JPM"])
+            self.assertEqual(worker.active_opportunities["MSFT"]["status"], "VETOED_EARNINGS_48H")
+            self.assertEqual(worker.active_opportunities["META"]["status"], "CLUSTER_CAP_REACHED")
+
+    def test_17_alpaca_trading_stream_hub_and_live_reconciliation(self):
+        """
+        Verifica el stream en tiempo real de ejecuciones Alpaca (`AlpacaTradeStreamHub`):
+        1. Normalización de `TradeUpdate` (enums + floats + timestamps).
+        2. Despertador sub-100ms (`wait_for_event`) y buffer secuencial (`events_since`).
+        3. Supervisor asíncrono: modo `SIMULATION_FALLBACK` sin claves, reconexión en caliente
+           al llamar `notify_credentials_updated()` y parada limpia (`stop()`).
+        4. Reacción en `main._on_alpaca_stream_trade_update`: limpieza de oportunidad pendiente
+           en `fill` de compra y conciliación inmediata con `audit_agent`.
+        """
+        import asyncio
+        import importlib
+        import sys
+        import types
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from alpaca_stream import AlpacaTradeStreamHub, normalize_trade_update
+
+        class _FakeEnum:
+            def __init__(self, value: str):
+                self.value = value
+
+        fake_order = types.SimpleNamespace(
+            id="ord-123",
+            client_order_id="cli-123",
+            symbol="nvda",
+            side=_FakeEnum("BUY"),
+            order_type=_FakeEnum("MARKETABLE_LIMIT"),
+            order_class=_FakeEnum("BRACKET"),
+            status=_FakeEnum("FILLED"),
+            qty="12",
+            filled_qty="12",
+            filled_avg_price="135.40",
+            limit_price="135.60",
+            stop_price=None,
+        )
+        fake_tu = types.SimpleNamespace(
+            event=_FakeEnum("FILL"),
+            execution_id="exec-999",
+            order=fake_order,
+            qty="12",
+            price="135.40",
+            position_qty="12",
+            timestamp=datetime(2026, 12, 18, 15, 30, tzinfo=timezone.utc),
+        )
+        norm = normalize_trade_update(fake_tu, seq=1)
+        self.assertEqual(norm["seq"], 1)
+        self.assertEqual(norm["event"], "fill")
+        self.assertEqual(norm["symbol"], "NVDA")
+        self.assertEqual(norm["side"], "buy")
+        self.assertEqual(norm["qty"], 12.0)
+        self.assertEqual(norm["price"], 135.40)
+
+        # Prueba del supervisor asíncrono + wakeup instantáneo + hot-reload de credenciales
+        async def _exercise_hub():
+            cfg_state = {
+                "alpaca_api_key": "TU_API_KEY_SIMULACION",
+                "alpaca_secret_key": "TU_SECRET_KEY",
+                "alpaca_paper": True,
+            }
+
+            class _FakeWS:
+                def __init__(self):
+                    self._frames = asyncio.Queue()
+                    self._frames.put_nowait(
+                        json.dumps({"stream": "listening", "data": {"streams": ["trade_updates"]}})
+                    )
+                    self._frames.put_nowait(
+                        json.dumps(
+                            {
+                                "stream": "trade_updates",
+                                "data": {
+                                    "event": "fill",
+                                    "qty": "5",
+                                    "price": "210.50",
+                                    "position_qty": "5",
+                                    "timestamp": "2026-12-18T15:31:00Z",
+                                    "order": {
+                                        "id": "ord-aapl-1",
+                                        "symbol": "AAPL",
+                                        "side": "buy",
+                                        "type": "limit",
+                                        "status": "filled",
+                                        "qty": "5",
+                                        "filled_qty": "5",
+                                        "filled_avg_price": "210.50",
+                                    },
+                                },
+                            }
+                        )
+                    )
+
+                async def recv(self):
+                    return await self._frames.get()
+
+                async def close(self):
+                    return None
+
+            class _FakeTradingStream:
+                def __init__(self, api_key, secret_key, paper=True):
+                    self.api_key = api_key
+                    self._handler = None
+                    self._ws = _FakeWS()
+
+                def subscribe_trade_updates(self, handler):
+                    self._handler = handler
+
+                async def _start_ws(self):
+                    return None
+
+                async def _dispatch(self, msg):
+                    if msg.get("stream") == "trade_updates" and self._handler:
+                        await self._handler(msg["data"])
+
+                async def close(self):
+                    await self._ws.close()
+
+            cb_events: list[dict] = []
+
+            async def _on_ev(ev: dict):
+                cb_events.append(ev)
+
+            hub = AlpacaTradeStreamHub(stream_factory=_FakeTradingStream)
+            hub.set_event_callback(_on_ev)
+            hub.start(lambda: dict(cfg_state))
+
+            await asyncio.sleep(0.05)
+            self.assertEqual(hub.mode, "SIMULATION_FALLBACK")
+            self.assertFalse(hub.connected)
+
+            # Activación en caliente de credenciales reales -> conecta y procesa frame < 200ms
+            waiter_task = asyncio.create_task(hub.wait_for_event(0, timeout=1.5))
+            cfg_state["alpaca_api_key"] = "PK_LIVE_VALID_KEY_123"
+            cfg_state["alpaca_secret_key"] = "SK_LIVE_VALID_SECRET_456"
+            hub.notify_credentials_updated()
+
+            woke = await waiter_task
+            self.assertTrue(woke)
+            await asyncio.sleep(0.03)
+            self.assertTrue(hub.connected)
+            self.assertEqual(hub.mode, "LIVE_PAPER")
+            self.assertEqual(hub.subscribed_streams, ["trade_updates"])
+
+            evs = hub.events_since(0)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["symbol"], "AAPL")
+            self.assertEqual(evs[0]["event"], "fill")
+            self.assertEqual(len(cb_events), 1)
+
+            await hub.stop()
+            self.assertFalse(hub.running)
+            self.assertFalse(hub.connected)
+
+        asyncio.run(_exercise_hub())
+
+        # Prueba de integración con main._on_alpaca_stream_trade_update
+        stub_mods: dict[str, types.ModuleType] = {}
+        if "fastapi" not in sys.modules:
+            try:
+                import fastapi  # noqa: F401
+            except ImportError:
+                fake_fa = types.ModuleType("fastapi")
+                class _FakeFastAPI:
+                    def __init__(self, *a, **kw): pass
+                    def add_middleware(self, *a, **kw): pass
+                    def _dec(self, *a, **kw): return lambda fn: fn
+                    get = post = put = delete = websocket = _dec
+                fake_fa.FastAPI = _FakeFastAPI
+                fake_fa.HTTPException = Exception
+                fake_fa.Query = lambda default=None, **kw: default
+                fake_fa.WebSocket = object
+                fake_fa.WebSocketDisconnect = Exception
+                fake_cors = types.ModuleType("fastapi.middleware.cors")
+                fake_cors.CORSMiddleware = object
+                fake_resp = types.ModuleType("fastapi.responses")
+                fake_resp.JSONResponse = lambda **kw: kw
+                stub_mods.update({
+                    "fastapi": fake_fa,
+                    "fastapi.middleware": types.ModuleType("fastapi.middleware"),
+                    "fastapi.middleware.cors": fake_cors,
+                    "fastapi.responses": fake_resp,
+                })
+        if "ta" not in sys.modules:
+            try:
+                import ta  # noqa: F401
+            except ImportError:
+                stub_mods["ta"] = types.ModuleType("ta")
+                m_mom = types.ModuleType("ta.momentum")
+                m_mom.RSIIndicator = m_mom.StochasticOscillator = object
+                m_tr = types.ModuleType("ta.trend")
+                m_tr.ADXIndicator = m_tr.EMAIndicator = m_tr.SMAIndicator = object
+                m_vol = types.ModuleType("ta.volatility")
+                m_vol.AverageTrueRange = object
+                stub_mods.update({"ta.momentum": m_mom, "ta.trend": m_tr, "ta.volatility": m_vol})
+
+        with patch.dict(sys.modules, stub_mods):
+            main_mod = importlib.import_module("main")
+            main_mod.scanner_worker.active_opportunities["AAPL"] = {"ticker": "AAPL", "status": "READY"}
+            reconcile_mock = MagicMock()
+            fake_orders = {"orders": [{"id": "ord-aapl-1", "symbol": "AAPL", "status": "filled"}]}
+
+            with patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value=fake_orders)), \
+                 patch.object(main_mod.audit_agent, "reconcile_with_alpaca_orders", reconcile_mock), \
+                 patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": True, "equity": 5120.0}):
+                asyncio.run(
+                    main_mod._on_alpaca_stream_trade_update(
+                        {
+                            "event": "fill",
+                            "symbol": "AAPL",
+                            "side": "buy",
+                            "qty": 5.0,
+                            "price": 210.50,
+                            "status": "filled",
+                        }
+                    )
+                )
+
+            self.assertNotIn("AAPL", main_mod.scanner_worker.active_opportunities)
+            reconcile_mock.assert_called_once_with(fake_orders["orders"])
 
 
 if __name__ == "__main__":

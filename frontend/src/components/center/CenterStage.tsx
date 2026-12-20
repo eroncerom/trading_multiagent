@@ -6,9 +6,14 @@ import { LiveMarketScannerGrid } from "./LiveMarketScannerGrid";
 import { InstantActionView } from "./InstantActionView";
 import { useCandles, useOpportunities } from "@/hooks/useTradingData";
 import { api } from "@/lib/api";
-import type { CandleInterval } from "@/types/trading";
+import type { CandleInterval, PositionItem } from "@/types/trading";
 
-export function CenterStage() {
+interface CenterStageProps {
+  activePositions?: PositionItem[];
+  requestedTicker?: { ticker: string; nonce: number } | null;
+}
+
+export function CenterStage({ activePositions = [], requestedTicker = null }: CenterStageProps = {}) {
   const qc = useQueryClient();
   const opportunitiesQ = useOpportunities();
 
@@ -27,7 +32,18 @@ export function CenterStage() {
     }
   }, [opportunities.length, selectedTicker]);
 
+  // Saltar al gráfico cuando el usuario clica una posición abierta o un toast en vivo
+  useEffect(() => {
+    if (requestedTicker?.ticker) {
+      setSelectedTicker(requestedTicker.ticker.toUpperCase());
+      setViewMode("CHART");
+    }
+  }, [requestedTicker]);
+
   const activeOppForSelected = opportunities.find((o) => o.ticker === selectedTicker);
+  const activePosForSelected = activePositions.find(
+    (p) => p.symbol.toUpperCase() === (selectedTicker || "").toUpperCase(),
+  );
   const candlesQ = useCandles(selectedTicker, viewMode === "CHART", candleInterval);
 
   // Mutaciones de 1 clic
@@ -97,6 +113,7 @@ export function CenterStage() {
               : null
           }
           opportunity={activeOppForSelected}
+          activePosition={activePosForSelected}
           totalAssets={marketWatch.length}
           onBackToRadar={() => setViewMode("RADAR")}
           onApprove={(t) => approveMutation.mutate(t)}

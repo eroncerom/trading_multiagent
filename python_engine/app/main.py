@@ -24,6 +24,8 @@ from ta.volatility import AverageTrueRange
 
 import ai_advisor
 import copilot_agent
+from alpaca_stream import alpaca_stream_hub
+from earnings_guard import get_earnings_guard_info
 from audit_agent import (
     AUDIT_DIR,
     CLUSTER_SECTOR_BENCHMARKS,
@@ -1810,11 +1812,14 @@ class AutonomousScannerWorker:
             new_for_webhook: list[dict[str, Any]] = []
             auto_buy_events: list[dict[str, Any]] = []
 
-            # Pre-cálculo único de sesión NY, cupo real (posiciones + compras OPEN) y efectivo libre para FULL_AUTO
+            # Pre-cálculo único de sesión NY, cupo real (posiciones + compras OPEN), tope por clúster y efectivo libre para FULL_AUTO
             params_pass = audit_agent.strategy_params
             max_conc = int(params_pass.get("max_concurrent_positions", 6))
+            max_per_cluster = int(params_pass.get("max_positions_per_cluster", 3))
+            earnings_blackout_hours = float(params_pass.get("earnings_blackout_hours", 48.0))
             full_auto_session_state: Optional[dict[str, Any]] = None
             occupied_symbols: set[str] = set()
+            cluster_counts: dict[str, int] = {}
             available_cash_usd: float = float(self.portfolio_value)
             market_closed_logged = False
 
@@ -1828,8 +1833,10 @@ class AutonomousScannerWorker:
                 committed_capital = 0.0
                 for p in open_pos_snap.get("positions") or []:
                     psym = str(p.get("symbol", "")).upper()
-                    if psym:
+                    if psym and psym not in occupied_symbols:
                         occupied_symbols.add(psym)
+                        pcl = audit_agent._resolve_ticker_cluster(psym)
+                        cluster_counts[pcl] = cluster_counts.get(pcl, 0) + 1
                     committed_capital += abs(float(p.get("market_value") or 0.0))
 
                 for o in open_ord_snap.get("orders") or []:
@@ -1837,8 +1844,10 @@ class AutonomousScannerWorker:
                     ostatus = str(o.get("status", "")).lower()
                     if "buy" in oside and ostatus in ("new", "accepted", "pending_new", "partially_filled", "held", "open"):
                         osym = str(o.get("symbol", "")).upper()
-                        if osym:
+                        if osym and osym not in occupied_symbols:
                             occupied_symbols.add(osym)
+                            ocl = audit_agent._resolve_ticker_cluster(osym)
+                            cluster_counts[ocl] = cluster_counts.get(ocl, 0) + 1
                         rem_qty = max(0.0, float(o.get("qty") or 0.0) - float(o.get("filled_qty") or 0.0))
                         lim_px = float(o.get("limit_price") or o.get("filled_avg_price") or 0.0)
                         committed_capital += rem_qty * lim_px
@@ -1890,11 +1899,25 @@ class AutonomousScannerWorker:
 
                 await zero_loss_signal_bus.emit_signal(opp)
 
+                # Escudo Determinista de Calendario de Earnings (<48h, 0 tokens LLM, inmune a HTTP 429 de Gemini)
+                earnings_info = await asyncio.to_thread(
+                    get_earnings_guard_info, ticker, earnings_blackout_hours
+                )
+                opp["earnings_info"] = earnings_info
+
                 carried = (existing or {}).get("ai_advice")
                 if carried and carried.get("status") in ("DONE", "PENDING"):
                     opp["ai_advice"] = carried
 
                 if self.execution_mode == "FULL_AUTO":
+                    # Guardarraíl 0: Veto determinista de Earnings (<48h)
+                    if earnings_info.get("blackout_active") and not self.force_test_signal:
+                        opp["status"] = "VETOED_EARNINGS_48H"
+                        opp["rejection_reason"] = earnings_info.get("reason")
+                        self.active_opportunities[ticker] = opp
+                        logger.info(f"[ESCUDO EARNINGS] Entrada automática en {ticker} bloqueada: {earnings_info.get('reason')}")
+                        continue
+
                     # Guardarraíl 1: Prohibido despachar compras automáticas fuera de sesión regular NY (salvo force_test_signal)
                     if (
                         full_auto_session_state is not None
@@ -1919,6 +1942,19 @@ class AutonomousScannerWorker:
                         self.active_opportunities[ticker] = opp
                         logger.info(
                             f"[CUPO CARTERA] {ticker} en espera: {len(occupied_symbols)}/{max_conc} plazas ocupadas (posiciones + compras abiertas)."
+                        )
+                        continue
+
+                    # Guardarraíl 2B: Límite de concentración sectorial por clúster (máx 3 posiciones por clúster)
+                    opp_cluster = str(opp.get("cluster_id") or audit_agent._resolve_ticker_cluster(ticker))
+                    if cluster_counts.get(opp_cluster, 0) >= max_per_cluster:
+                        opp["status"] = "CLUSTER_CAP_REACHED"
+                        opp["rejection_reason"] = (
+                            f"Tope sectorial alcanzado ({cluster_counts[opp_cluster]}/{max_per_cluster} posiciones en {opp_cluster})."
+                        )
+                        self.active_opportunities[ticker] = opp
+                        logger.info(
+                            f"[TOPE CLÚSTER] {ticker} bloqueado: {cluster_counts[opp_cluster]}/{max_per_cluster} en {opp_cluster}."
                         )
                         continue
 
@@ -1999,6 +2035,7 @@ class AutonomousScannerWorker:
                     exec_res = await asyncio.to_thread(submit_bracket_order_sync, auto_req)
                     if exec_res.get("status") in ("LIVE_PAPER_BRACKET_SENT", "SIMULATED_BRACKET_SENT"):
                         occupied_symbols.add(ticker)
+                        cluster_counts[opp_cluster] = cluster_counts.get(opp_cluster, 0) + 1
                         available_cash_usd = round(max(0.0, available_cash_usd - needed_cash), 2)
                         self.auto_executed_tickers_cooldown[ticker] = now_ts
                         opp["status"] = "AUTO_EXECUTED_BRACKET_OCO"
@@ -2216,6 +2253,7 @@ class AutonomousScannerWorker:
                 "queue_size": zero_loss_signal_bus.queue_size,
                 "active_signals_count": len(zero_loss_signal_bus.get_active_signals()),
             },
+            "alpaca_stream": alpaca_stream_hub.get_status(),
             "last_error": self.last_error,
         }
 
@@ -2295,9 +2333,47 @@ async def _always_on_position_guardian_loop(stop_evt: asyncio.Event) -> None:
         _GUARDIAN_BG_STATE["running"] = False
 
 
+_ALPACA_STREAM_RECONCILE_LOCK = asyncio.Lock()
+
+
+async def _on_alpaca_stream_trade_update(payload: dict[str, Any]) -> None:
+    """
+    Reacción inmediata del motor ante eventos `trade_updates` del WebSocket de Alpaca:
+    - En `fill` de compra: retira cualquier oportunidad pendiente duplicada de ese ticker.
+    - En `fill` / `partial_fill` / `canceled` / `expired` / `rejected`: concilia al instante el
+      libro inmutable (`audit_agent.reconcile_with_alpaca_orders`) y sincroniza equity sin
+      esperar a que un navegador consulte `/portfolio/live-summary`.
+    """
+    ev = str(payload.get("event") or "").lower()
+    sym = str(payload.get("symbol") or "").upper()
+    side = str(payload.get("side") or "").lower()
+    qty = payload.get("qty")
+    price = payload.get("price")
+
+    if ev in ("fill", "partial_fill", "rejected", "expired", "canceled", "replaced"):
+        logger.info(
+            f"[ALPACA STREAM] {ev.upper()} | {sym} | {side.upper()} "
+            f"qty={qty} @ ${price} (status={payload.get('status')})"
+        )
+
+    if ev == "fill" and side == "buy" and sym:
+        scanner_worker.active_opportunities.pop(sym, None)
+
+    if ev in ("fill", "partial_fill", "canceled", "expired", "rejected"):
+        async with _ALPACA_STREAM_RECONCILE_LOCK:
+            orders_snap = await get_alpaca_orders(status="all")
+            if orders_snap.get("orders"):
+                await asyncio.to_thread(audit_agent.reconcile_with_alpaca_orders, orders_snap["orders"])
+            if ev in ("fill", "partial_fill") and scanner_worker.auto_sync_alpaca_equity and scanner_worker.portfolio_source != "MANUAL_OVERRIDE":
+                acct = await asyncio.to_thread(fetch_alpaca_account_sync)
+                scanner_worker._sync_effective_portfolio(acct, reset_baseline=False)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg = reload_env_config()
+    alpaca_stream_hub.set_event_callback(_on_alpaca_stream_trade_update)
+    alpaca_stream_hub.start(reload_env_config)
     guardian_stop_evt = asyncio.Event()
     guardian_task = asyncio.create_task(_always_on_position_guardian_loop(guardian_stop_evt))
     try:
@@ -2311,6 +2387,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await alpaca_stream_hub.stop()
         guardian_stop_evt.set()
         guardian_task.cancel()
         try:
@@ -2362,6 +2439,9 @@ def health_check():
         "macro_regime_status": _MACRO_REGIME_STATE["last_regime"].get("status"),
         "guardian_24x7_active": _GUARDIAN_BG_STATE["running"],
         "guardian_last_check_at": _GUARDIAN_BG_STATE["last_check_at"],
+        "alpaca_stream_connected": alpaca_stream_hub.connected,
+        "alpaca_stream_mode": alpaca_stream_hub.mode,
+        "alpaca_stream_events": alpaca_stream_hub.latest_seq,
     }
 
 
@@ -3260,6 +3340,7 @@ async def configure_alpaca_credentials(creds: AlpacaCredentialsRequest):
     os.environ["ALPACA_API_KEY"] = creds.api_key.strip()
     os.environ["ALPACA_SECRET_KEY"] = creds.secret_key.strip()
     os.environ["ALPACA_PAPER"] = "true" if creds.paper else "false"
+    alpaca_stream_hub.notify_credentials_updated()
 
     return {
         "status": "CONNECTED_AND_SAVED",
@@ -3268,6 +3349,15 @@ async def configure_alpaca_credentials(creds: AlpacaCredentialsRequest):
         "equity": float(acct.equity),
         "buying_power": float(acct.buying_power),
         "currency": str(acct.currency),
+    }
+
+
+@app.get("/alpaca/stream/status")
+async def get_alpaca_stream_status():
+    """Devuelve el estado en vivo del WebSocket `TradingStream` de Alpaca y los últimos eventos."""
+    return {
+        **alpaca_stream_hub.get_status(),
+        "recent_events": alpaca_stream_hub.recent_events(30),
     }
 
 
@@ -3674,6 +3764,9 @@ def build_candles_payload_sync(ticker: str, bars: int, interval: str = "1d") -> 
             "financial_metrics": risk.get("financial_metrics"),
         },
         "technical_analysis": snap.get("technical_analysis") if snap else None,
+        "earnings_info": get_earnings_guard_info(
+            ticker, float(params.get("earnings_blackout_hours", 48.0))
+        ),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -3904,14 +3997,18 @@ async def engine_stop():
 @app.websocket("/ws/live")
 async def websocket_live(ws: WebSocket):
     """
-    Canal en tiempo real para la GUI. Emite un STATE_SNAPSHOT al conectar y cada 2 s, y eventos
-    puntuales: OPPORTUNITY_ALERT, ORDER_EXECUTED, CIRCUIT_BREAKER_HALT, SESSION_AUDIT_READY, MACRO_REGIME_UPDATE.
+    Canal en tiempo real para la GUI. Emite un STATE_SNAPSHOT al conectar, cada 2 s, e
+    inmediatamente (<100 ms) al llegar cualquier `trade_update` del `TradingStream` de Alpaca.
+    Eventos emitidos: OPPORTUNITY_ALERT, ORDER_EXECUTED, ALPACA_TRADE_UPDATE,
+    CIRCUIT_BREAKER_HALT, SESSION_AUDIT_READY, MACRO_REGIME_UPDATE.
     """
     await ws.accept()
     seen_opps = set(scanner_worker.active_opportunities.keys())
     seen_exec = len(scanner_worker.execution_history)
     seen_audit = scanner_worker.last_audit_report.get("audit_id") if scanner_worker.last_audit_report else None
     seen_macro_status = _MACRO_REGIME_STATE["last_regime"].get("status")
+    seen_broker_seq = alpaca_stream_hub.latest_seq
+    seen_watch_id: Optional[int] = None
     was_running = scanner_worker.running
     try:
         while True:
@@ -3925,6 +4022,12 @@ async def websocket_live(ws: WebSocket):
                 for ex in scanner_worker.execution_history[: len(scanner_worker.execution_history) - seen_exec]:
                     events.append({"type": "ORDER_EXECUTED", "execution": ex})
             seen_exec = len(scanner_worker.execution_history)
+
+            new_broker_events = alpaca_stream_hub.events_since(seen_broker_seq)
+            if new_broker_events:
+                for bev in new_broker_events:
+                    events.append({"type": "ALPACA_TRADE_UPDATE", "trade_update": bev})
+                seen_broker_seq = int(new_broker_events[-1]["seq"])
 
             if was_running and not scanner_worker.running and "CIRCUIT_BREAKER" in str(scanner_worker.last_stop_reason):
                 events.append({"type": "CIRCUIT_BREAKER_HALT", "reason": scanner_worker.last_stop_reason})
@@ -3940,18 +4043,27 @@ async def websocket_live(ws: WebSocket):
                 events.append({"type": "MACRO_REGIME_UPDATE", "macro_regime": curr_macro})
                 seen_macro_status = curr_macro.get("status")
 
+            curr_watch = scanner_worker.market_watch
+            include_watch = id(curr_watch) != seen_watch_id
+            if include_watch:
+                seen_watch_id = id(curr_watch)
+
             await ws.send_json(
                 {
                     "type": "STATE_SNAPSHOT",
                     "status": scanner_worker.get_status(),
                     "macro_regime": curr_macro,
+                    "alpaca_stream": alpaca_stream_hub.get_status(),
                     "opportunities": list(scanner_worker.active_opportunities.values()),
-                    "market_watch": scanner_worker.market_watch,
+                    "market_watch": curr_watch if include_watch else None,
                     "events": events,
                     "server_time": datetime.now(timezone.utc).isoformat(),
                 }
             )
-            await asyncio.sleep(2.0)
+            woke_on_broker_event = await alpaca_stream_hub.wait_for_event(seen_broker_seq, timeout=2.0)
+            if woke_on_broker_event:
+                # Micro-ventana de 80 ms para agrupar ráfagas (new -> accepted -> partial_fill -> fill) en un único frame
+                await asyncio.sleep(0.08)
     except (WebSocketDisconnect, asyncio.CancelledError):
         return
     except Exception as exc:

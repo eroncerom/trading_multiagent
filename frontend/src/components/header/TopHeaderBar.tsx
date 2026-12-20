@@ -1,17 +1,31 @@
 "use client";
 
-import { Activity, ShieldAlert, ShieldCheck, AlertTriangle, WifiOff, Sparkles } from "lucide-react";
+import { Activity, ShieldAlert, ShieldCheck, AlertTriangle, Wifi, WifiOff, Sparkles, Volume2, VolumeX, Moon, Sun, Search } from "lucide-react";
 import clsx from "clsx";
 import { EngineSessionController } from "./EngineSessionController";
 import { GlobalMarketClocks } from "./GlobalMarketClocks";
 import { LivePortfolioStrip } from "./LivePortfolioStrip";
 import { useLiveSummary, useScannerStatus } from "@/hooks/useTradingData";
+import { useDeskTheme } from "@/hooks/useDeskTheme";
 
 interface TopHeaderBarProps {
   onOpenCopilot?: () => void;
+  onOpenCommandPalette?: () => void;
+  wsConnected?: boolean;
+  alpacaStreamConnected?: boolean;
+  soundEnabled?: boolean;
+  onToggleSound?: () => void;
 }
 
-export function TopHeaderBar({ onOpenCopilot }: TopHeaderBarProps = {}) {
+export function TopHeaderBar({
+  onOpenCopilot,
+  onOpenCommandPalette,
+  wsConnected = false,
+  alpacaStreamConnected = false,
+  soundEnabled = true,
+  onToggleSound,
+}: TopHeaderBarProps = {}) {
+  const { isDark, toggleTheme } = useDeskTheme();
   const statusQ = useScannerStatus();
   const summaryQ = useLiveSummary();
   const offline = statusQ.isError && summaryQ.isError;
@@ -41,6 +55,26 @@ export function TopHeaderBar({ onOpenCopilot }: TopHeaderBarProps = {}) {
                 )}
               />
               {offline ? "motor sin conexión" : status?.running ? `escaneando cada ${status.interval_seconds}s` : "motor detenido"}
+              {!offline && (
+                <span
+                  title={
+                    wsConnected && alpacaStreamConnected
+                      ? "WebSocket /ws/live + Alpaca TradingStream (fills en tiempo real <100ms)"
+                      : wsConnected
+                        ? "Streaming en tiempo real vía WebSocket /ws/live (Alpaca Stream en espera)"
+                        : "Fallback HTTP polling"
+                  }
+                  className={clsx(
+                    "ml-1 inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-[9px] font-bold uppercase tracking-wide",
+                    wsConnected
+                      ? "bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800"
+                      : "bg-slate-100 text-slate-500 border border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700",
+                  )}
+                >
+                  {wsConnected ? <Wifi className="h-2.5 w-2.5" /> : <WifiOff className="h-2.5 w-2.5" />}
+                  {wsConnected && alpacaStreamConnected ? "WS · STREAM" : wsConnected ? "WS" : "HTTP"}
+                </span>
+              )}
             </span>
           </div>
         </div>
@@ -91,6 +125,41 @@ export function TopHeaderBar({ onOpenCopilot }: TopHeaderBarProps = {}) {
               <span>Amp {breadthPct.toFixed(0)}%</span>
             </div>
           </div>
+        )}
+
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            title="Buscador rápido de activos y comandos (Ctrl+K)"
+            className="hidden md:flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-soft hover:border-scan hover:text-ink transition-colors cursor-pointer"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="text-[11px]">Buscar</span>
+            <kbd className="rounded border border-line bg-slate-50 px-1 py-0.2 font-mono text-[9.5px] font-bold text-ink-soft">
+              Ctrl K
+            </kbd>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={isDark ? "Cambiar a Modo Claro" : "Cambiar a Modo Oscuro Institucional"}
+          className="hidden sm:flex items-center justify-center rounded-lg border border-line bg-surface p-1.5 text-ink-soft hover:bg-slate-50 hover:text-ink transition-colors cursor-pointer"
+        >
+          {isDark ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-indigo-600" />}
+        </button>
+
+        {onToggleSound && (
+          <button
+            type="button"
+            onClick={onToggleSound}
+            title={soundEnabled ? "Silenciar alertas sonoras de mesa" : "Activar alertas sonoras de mesa"}
+            className="hidden sm:flex items-center justify-center rounded-lg border border-line bg-surface p-1.5 text-ink-soft hover:bg-slate-50 hover:text-ink transition-colors cursor-pointer"
+          >
+            {soundEnabled ? <Volume2 className="h-3.5 w-3.5 text-emerald-600" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
+          </button>
         )}
 
         {onOpenCopilot && (

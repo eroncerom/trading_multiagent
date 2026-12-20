@@ -2,10 +2,10 @@
 
 import React from "react";
 import clsx from "clsx";
-import { ArrowLeft, Loader2, AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
+import { ArrowLeft, Loader2, AlertTriangle, CheckCircle2, RefreshCw, CalendarClock, ShieldCheck } from "lucide-react";
 import { CandlestickBracketChart } from "./CandlestickBracketChart";
 import { OneClickExecutionCard } from "./OneClickExecutionCard";
-import type { CandleInterval, CandleResponse, OpportunityItem } from "@/types/trading";
+import type { CandleInterval, CandleResponse, OpportunityItem, PositionItem } from "@/types/trading";
 
 const TIMEFRAME_OPTIONS: { value: CandleInterval; label: string }[] = [
   { value: "5m", label: "5m" },
@@ -24,6 +24,7 @@ interface InstantActionViewProps {
   onRefreshCandles?: () => void;
   candlesError?: string | null;
   opportunity: OpportunityItem | undefined;
+  activePosition?: PositionItem | null;
   totalAssets?: number;
   onBackToRadar: () => void;
   onApprove: (ticker: string) => void;
@@ -43,6 +44,7 @@ export function InstantActionView({
   onRefreshCandles,
   candlesError,
   opportunity,
+  activePosition,
   totalAssets,
   onBackToRadar,
   onApprove,
@@ -51,11 +53,30 @@ export function InstantActionView({
   isApproving,
   isDismissing,
 }: InstantActionViewProps) {
-  const entryPrice = opportunity?.entry_price ?? candleData?.bracket_preview?.entry_price;
+  const isLivePosition = Boolean(activePosition);
+  const entryPrice =
+    activePosition?.avg_entry_price ??
+    opportunity?.entry_price ??
+    candleData?.bracket_preview?.entry_price;
   const stopLossPrice =
-    opportunity?.order_sizing?.stop_loss_price ?? candleData?.bracket_preview?.stop_loss_price;
+    activePosition?.stop_loss_price ??
+    opportunity?.order_sizing?.stop_loss_price ??
+    candleData?.bracket_preview?.stop_loss_price ??
+    undefined;
   const takeProfitPrice =
-    opportunity?.order_sizing?.take_profit_price ?? candleData?.bracket_preview?.take_profit_price;
+    activePosition?.take_profit_price ??
+    opportunity?.order_sizing?.take_profit_price ??
+    candleData?.bracket_preview?.take_profit_price ??
+    undefined;
+  const guardianSteps =
+    isLivePosition && entryPrice && takeProfitPrice && takeProfitPrice > entryPrice
+      ? {
+          stage1Be: Number((entryPrice + (takeProfitPrice - entryPrice) * 0.5).toFixed(2)),
+          stage2Trail: Number((entryPrice + (takeProfitPrice - entryPrice) * 0.7).toFixed(2)),
+          stage3NearTp: Number((entryPrice + (takeProfitPrice - entryPrice) * 0.85).toFixed(2)),
+        }
+      : undefined;
+  const earningsInfo = opportunity?.earnings_info ?? candleData?.earnings_info;
   const ind = candleData?.indicators;
   const tech = opportunity?.technical_analysis ?? candleData?.technical_analysis;
   const nearestSup = tech?.support_resistance?.nearest_support;
@@ -85,7 +106,7 @@ export function InstantActionView({
                 className={clsx(
                   "rounded-md px-2 py-0.5 text-[10px] font-bold transition-colors",
                   interval === tf.value
-                    ? "bg-ink text-white"
+                    ? "bg-scan text-white"
                     : "text-ink-soft hover:text-ink",
                 )}
               >
@@ -123,6 +144,30 @@ export function InstantActionView({
           >
             Score {score}/100
           </span>
+          {activePosition && (
+            <span className="flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-800 border border-emerald-200">
+              <ShieldCheck className="h-3 w-3 text-emerald-600" />
+              POSICIÓN ABIERTA · {activePosition.qty} acc @ ${activePosition.avg_entry_price.toFixed(2)}
+            </span>
+          )}
+          {earningsInfo?.next_earnings_date && (
+            <span
+              title={earningsInfo.reason ?? `Próximos resultados el ${earningsInfo.next_earnings_date}`}
+              className={clsx(
+                "flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border",
+                earningsInfo.blackout_active
+                  ? "bg-rose-50 text-rose-700 border-rose-300"
+                  : (earningsInfo.days_to_earnings ?? 99) <= 10
+                    ? "bg-amber-50 text-amber-800 border-amber-200"
+                    : "bg-slate-50 text-slate-600 border-slate-200",
+              )}
+            >
+              <CalendarClock className="h-3 w-3" />
+              {earningsInfo.blackout_active
+                ? `VETO EARNINGS (${earningsInfo.next_earnings_date})`
+                : `Earnings ${earningsInfo.next_earnings_date}${earningsInfo.days_to_earnings !== null ? ` (${earningsInfo.days_to_earnings}d)` : ""}`}
+            </span>
+          )}
           {fallingKnife && (
             <span className="flex items-center gap-1 rounded-full bg-sell-bg px-2.5 py-0.5 text-[10px] font-bold text-sell border border-rose-200">
               <AlertTriangle className="h-3 w-3" /> ROTURA BAJISTA / CUCHILLO CAYENDO
@@ -152,6 +197,8 @@ export function InstantActionView({
             entryPrice={entryPrice}
             stopLossPrice={stopLossPrice}
             takeProfitPrice={takeProfitPrice}
+            isLivePosition={isLivePosition}
+            guardianSteps={guardianSteps}
             supportPrice={nearestSup?.price}
             supportTouches={nearestSup?.touches}
             resistancePrice={nearestRes?.price}
