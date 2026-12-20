@@ -437,6 +437,58 @@ def test_support_resistance_zones_and_candlestick_patterns():
     assert tri_pat is not None and tri_pat["pattern"] == "ASCENDING_TRIANGLE" and tri_pat["status"] == "CONFIRMED"
 
 
+def test_inverse_hs_rejects_steep_downward_neckline_below_shoulders():
+    # Simula un descenso pronunciado con dos picos intermedios cercanos (pendiente negativa fuerte)
+    # donde extrapolar la recta hacia la derecha hundiría la neckline por debajo de los hombros (caso DKNG).
+    closes = _interpolate_waypoints([
+        (0, 24.0),
+        (10, 20.5),
+        (18, 16.55),  # Left shoulder
+        (22, 18.80),  # Peak 1 alto
+        (27, 15.43),  # Head
+        (31, 17.10),  # Peak 2 más bajo (pendiente pronunciada -9% en 9 barras -> >0.4%/barra)
+        (38, 16.85),  # Right shoulder
+        (52, 17.05),  # Lateral/bajista debajo de picos reales
+    ])
+    vols = [1_000_000.0] * len(closes)
+    vols[-1] = 2_000_000.0
+    df = _make_ohlcv(closes, vols)
+    res = detect_inverse_head_and_shoulders(df)
+    if res is not None:
+        assert res["neckline"] >= min(res["pivots"]["left_shoulder"], res["pivots"]["right_shoulder"]), (
+            f"La neckline ({res['neckline']}) jamás puede quedar por debajo de los hombros ({res['pivots']})"
+        )
+
+
+def test_dual_gate_blocks_ai_unavailable_fallback_in_bearish_trend():
+    tech_bearish_ok = {
+        "status": "DONE",
+        "verdict": "APPROVE",
+        "confidence": 86,
+        "trend_ok": False,  # Precio < SMA200 (BEARISH_TREND)
+        "headline": "Figura de vuelta confirmada bajo SMA200.",
+    }
+    ai_429 = {"status": "UNAVAILABLE", "verdict": None, "reason": "HTTP 429"}
+    gate_bear = evaluate_dual_gate(
+        ai_429,
+        tech_bearish_ok,
+        {"dual_gate_fail_closed": True, "dual_gate_allow_tech_fallback_on_ai_unavailable": True},
+        quant_score=88,
+    )
+    assert gate_bear["passed"] is False, f"No debe permitir fallback ciego con HTTP 429 bajo SMA200: {gate_bear}"
+    assert gate_bear["status"] == "AI_UNAVAILABLE_BEARISH_REGIME"
+
+    tech_bullish_ok = {**tech_bearish_ok, "trend_ok": True}
+    gate_bull = evaluate_dual_gate(
+        ai_429,
+        tech_bullish_ok,
+        {"dual_gate_fail_closed": True, "dual_gate_allow_tech_fallback_on_ai_unavailable": True},
+        quant_score=88,
+    )
+    assert gate_bull["passed"] is True
+    assert gate_bull["status"] == "APPROVED_TECH_FALLBACK"
+
+
 if __name__ == "__main__":
     test_inverse_head_and_shoulders_confirmed()
     test_double_bottom_confirmed_and_fakeout_rejected_without_volume()
@@ -446,4 +498,6 @@ if __name__ == "__main__":
     test_dow_trend_structure_blocks_downtrend_even_above_sma200()
     test_bearish_hch_top_and_double_top_veto_entries()
     test_support_resistance_zones_and_candlestick_patterns()
+    test_inverse_hs_rejects_steep_downward_neckline_below_shoulders()
+    test_dual_gate_blocks_ai_unavailable_fallback_in_bearish_trend()
     print("ALL CHART PATTERN, DOW TREND, BEARISH VETO, S/R & CANDLESTICK TESTS PASSED!")

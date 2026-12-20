@@ -28,9 +28,7 @@ class ZeroLossSignalBus:
 
     def __init__(self, ttl_seconds: int = 900):
         self.ttl_seconds = ttl_seconds
-        self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self._active_signals: dict[str, dict[str, Any]] = {}
-        self._counter: int = 0
         self._load_persisted_inbox()
 
     def _load_persisted_inbox(self) -> None:
@@ -42,7 +40,7 @@ class ZeroLossSignalBus:
                 for tk, sig in data.items():
                     # Conservar si no ha expirado su TTL
                     ts = sig.get("queued_timestamp", 0)
-                    if (now - ts) < self.ttl_seconds and sig.get("status") not in ("EXECUTED", "DISMISSED"):
+                    if (now - ts) < self.ttl_seconds and sig.get("status") not in ("EXECUTED", "DISMISSED", "EXPIRED"):
                         valid[tk] = sig
                 self._active_signals = valid
                 logger.info(f"[ZeroLossSignalBus] Recuperadas {len(self._active_signals)} señales vivas desde inbox.")
@@ -50,18 +48,33 @@ class ZeroLossSignalBus:
                 logger.warning(f"[ZeroLossSignalBus] Error cargando signals_inbox.json: {e}")
 
     def persist_inbox(self) -> None:
+        tmp_file = SIGNALS_INBOX_FILE.with_name(f".{SIGNALS_INBOX_FILE.name}.{int(time.time()*1000)}.tmp")
         try:
-            SIGNALS_INBOX_FILE.write_text(
+            tmp_file.write_text(
                 json.dumps(self._active_signals, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+            for attempt in range(6):
+                try:
+                    os.replace(tmp_file, SIGNALS_INBOX_FILE)
+                    return
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
         except Exception as e:
             logger.debug(f"[ZeroLossSignalBus] Error guardando signals_inbox.json: {e}")
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
 
     async def emit_signal(self, raw_signal: dict[str, Any]) -> bool:
         """
-        Recibe una señal detectada por cualquiera de los 8 subagentes y la encola de forma atómica.
-        Prioridad = 100 - quant_score (de modo que Score 100 tenga prioridad 0, máxima).
+        Recibe una señal detectada por cualquiera de los subagentes y la almacena de forma acotada
+        por ticker (O(1), sin fuga de memoria en colas sin consumidor).
         """
         ticker = raw_signal["ticker"]
         score = int(raw_signal.get("quant_score", 50))
@@ -77,36 +90,27 @@ class ZeroLossSignalBus:
         raw_signal["bus_status"] = "QUEUED"
 
         self._active_signals[ticker] = raw_signal
+        self._prune_expired_unlocked(now)
         self.persist_inbox()
-
-        # Prioridad invertida para heapq (0 = mayor prioridad)
-        # Se incluye un contador incremental único como desempate para evitar '<' not supported between instances of 'dict'
-        priority = 100 - score
-        self._counter += 1
-        await self._queue.put((priority, self._counter, ticker, raw_signal))
-        logger.info(f"[ZeroLossSignalBus] Señal {ticker} (Score {score}) encolada con éxito. Cola: {self._queue.qsize()}")
+        logger.info(f"[ZeroLossSignalBus] Señal {ticker} (Score {score}) registrada en bus. Activas: {len(self._active_signals)}")
         return True
 
-    async def get_next_signal(self) -> tuple[int, str, dict[str, Any]]:
-        item = await self._queue.get()
-        if len(item) == 4:
-            priority, _cnt, ticker, raw_signal = item
-            return (priority, ticker, raw_signal)
-        return item
-
-    def task_done(self) -> None:
-        self._queue.task_done()
+    def _prune_expired_unlocked(self, now: float) -> bool:
+        removed = False
+        for tk, sig in list(self._active_signals.items()):
+            ts = float(sig.get("queued_timestamp", 0) or 0)
+            st = sig.get("status")
+            if st in ("DISMISSED", "EXECUTED", "EXPIRED") or (now - ts) > self.ttl_seconds:
+                self._active_signals.pop(tk, None)
+                removed = True
+        return removed
 
     def get_active_signals(self) -> list[dict[str, Any]]:
         now = time.time()
-        # Limpieza de expiradas
-        alive = []
-        for tk, sig in list(self._active_signals.items()):
-            ts = sig.get("queued_timestamp", 0)
-            if (now - ts) > self.ttl_seconds and sig.get("status") not in ("EXECUTED", "DISMISSED"):
-                sig["status"] = "EXPIRED"
-            if sig.get("status") not in ("DISMISSED", "EXECUTED"):
-                alive.append(sig)
+        if self._prune_expired_unlocked(now):
+            self.persist_inbox()
+        alive = list(self._active_signals.values())
+        alive.sort(key=lambda s: int(s.get("quant_score", 0)), reverse=True)
         return alive
 
     def mark_executed(self, ticker: str) -> bool:
@@ -119,14 +123,14 @@ class ZeroLossSignalBus:
 
     def dismiss_signal(self, ticker: str) -> bool:
         if ticker in self._active_signals:
-            self._active_signals[ticker]["status"] = "DISMISSED"
+            self._active_signals.pop(ticker, None)
             self.persist_inbox()
             return True
         return False
 
     @property
     def queue_size(self) -> int:
-        return self._queue.qsize()
+        return len(self._active_signals)
 
 
 class TriggerExecutionAgent:
@@ -382,14 +386,49 @@ class TriggerExecutionAgent:
         pullback_low = raw_signal.get("pullback_low")
         recent_swing_high = raw_signal.get("recent_swing_high")
 
-        brackets = self.calculate_bracket_levels(
-            entry,
-            atr,
-            strategy_params,
-            recent_swing_high=recent_swing_high,
-            atr_15m=float(atr_15m) if atr_15m is not None else None,
-            pullback_low=float(pullback_low) if pullback_low is not None else None,
-        )
+        pattern_locked = bool(raw_signal.get("pattern_locked_levels", False))
+        locked_sl = raw_signal.get("stop_loss_price")
+        locked_tp = raw_signal.get("take_profit_price")
+        if (
+            pattern_locked
+            and locked_sl is not None
+            and locked_tp is not None
+            and 0 < float(locked_sl) < entry < float(locked_tp)
+        ):
+            sl_val = round(float(locked_sl), 2)
+            tp_val = round(float(locked_tp), 2)
+            risk_ps = round(max(0.01, entry - sl_val), 2)
+            tp_dist = max(0.01, tp_val - entry)
+            stage1_pct = float(strategy_params.get("tp_progress_stage1_be_pct", 0.50))
+            stage2_pct = float(strategy_params.get("tp_progress_stage2_trail_pct", 0.70))
+            stage3_pct = float(strategy_params.get("tp_progress_stage3_lock_pct", 0.85))
+            stage2_lock = float(strategy_params.get("trailing_stage2_lock_mfe_pct", 0.50))
+            stage3_lock = float(strategy_params.get("trailing_stage3_lock_mfe_pct", 0.75))
+            be_lock_r = float(strategy_params.get("breakeven_lock_r", 0.15))
+            brackets = {
+                "entry_price": round(entry, 2),
+                "risk_per_share": risk_ps,
+                "stop_loss_price": sl_val,
+                "take_profit_price": tp_val,
+                "tp_trimmed_by_resistance": False,
+                "breakeven_trigger_price": round(entry + (tp_dist * stage1_pct), 2),
+                "breakeven_lock_price": round(entry + (risk_ps * be_lock_r), 2),
+                "trailing_trigger_price": round(entry + (tp_dist * stage2_pct), 2),
+                "trailing_lock_price": round(entry + (tp_dist * stage2_pct * stage2_lock), 2),
+                "near_tp_trigger_price": round(entry + (tp_dist * stage3_pct), 2),
+                "near_tp_lock_price": round(entry + (tp_dist * stage3_pct * stage3_lock), 2),
+                "reward_risk_ratio": round(tp_dist / risk_ps, 2),
+                "recent_swing_high": recent_swing_high,
+            }
+        else:
+            brackets = self.calculate_bracket_levels(
+                entry,
+                atr,
+                strategy_params,
+                recent_swing_high=recent_swing_high,
+                atr_15m=float(atr_15m) if atr_15m is not None else None,
+                pullback_low=float(pullback_low) if pullback_low is not None else None,
+            )
         sizing = self.calculate_position_sizing(
             portfolio_value=portfolio_value,
             entry_price=entry,

@@ -372,6 +372,7 @@ def evaluate_dual_gate(
     tech_status = (technical_eval or {}).get("status")
     tech_verdict = (technical_eval or {}).get("verdict")
     tech_conf = int((technical_eval or {}).get("confidence") or 0)
+    tech_trend_ok = bool((technical_eval or {}).get("trend_ok", True))
     technical_ok = bool(tech_status == "DONE" and tech_verdict == "APPROVE")
 
     fund_status = (ai_advice or {}).get("status")
@@ -380,6 +381,7 @@ def evaluate_dual_gate(
 
     caution_pass = False
     tech_fallback_pass = False
+    bearish_fallback_blocked = False
 
     if fund_status == "DONE":
         if fund_verdict == "APPROVE" and not hard_catalyst:
@@ -395,8 +397,12 @@ def evaluate_dual_gate(
             fundamental_ok = technical_ok
             tech_fallback_pass = technical_ok
         elif allow_tech_fallback and technical_ok and max(eff_score, tech_conf) >= min_fallback_score:
-            fundamental_ok = True
-            tech_fallback_pass = True
+            if tech_trend_ok:
+                fundamental_ok = True
+                tech_fallback_pass = True
+            else:
+                fundamental_ok = False
+                bearish_fallback_blocked = True
         else:
             fundamental_ok = False
     else:
@@ -426,6 +432,12 @@ def evaluate_dual_gate(
         reason = (
             f"Bloqueado por ambos agentes (Fundamental={fund_verdict or fund_status or 'MISSING'}, "
             f"Técnico={tech_verdict or tech_status or 'MISSING'})."
+        )
+    elif bearish_fallback_blocked:
+        gate_status = "AI_UNAVAILABLE_BEARISH_REGIME"
+        reason = (
+            "Asesor IA no disponible en activo bajo SMA200 (BEARISH_TREND): "
+            "respaldo técnico automático desactivado contra tendencia primaria."
         )
     elif not fundamental_ok:
         gate_status = "BLOCKED_FUNDAMENTAL"

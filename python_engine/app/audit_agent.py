@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -226,6 +226,44 @@ DEFAULT_STRATEGY_PARAMS: dict[str, Any] = {
 }
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Escritura atómica en disco (temp + os.replace con reintento ante bloqueo NTFS/bind-mount)."""
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 def get_adaptive_allocation_pct(portfolio_value: float, params: dict[str, Any]) -> tuple[float, str]:
     """
     Calcula el tope máximo de capital invertido por operación adaptándose al tamaño de la cartera:
@@ -261,18 +299,63 @@ class IndependentAuditAgent:
     """
 
     def __init__(self) -> None:
+        self._ledger_lock = threading.RLock()
+        self._reconcile_lock = self._ledger_lock
         self.strategy_params: dict[str, Any] = self._load_strategy_params()
         self.current_session: Optional[dict[str, Any]] = None
         self.trades_cache: list[dict[str, Any]] = self._load_trades_ledger()
         self.audit_reports: list[dict[str, Any]] = self._load_json_list(REPORTS_FILE)
         self.sessions_history: list[dict[str, Any]] = self._load_json_list(SESSIONS_FILE)
         self.position_excursions: dict[str, dict[str, Any]] = self._load_json_dict(POSITION_EXCURSIONS_FILE)
-        self._reconcile_lock = threading.Lock()
         self.dynamic_adjustments_log: list[dict[str, Any]] = self._load_json_list(DYNAMIC_ADJUSTMENTS_LOG_FILE)
         self.auto_adapt_positions: bool = bool(self.strategy_params.get("auto_adapt_positions", True))
         self._telemetry_cache: dict[str, Any] = {"timestamp": 0.0, "data": {}}
         self.last_cluster_audit: Optional[dict[str, Any]] = None
         self.last_active_positions_audit: Optional[dict[str, Any]] = None
+
+    def get_trades_snapshot(self) -> list[dict[str, Any]]:
+        """Devuelve una copia segura de la lista de operaciones bajo _ledger_lock sin releer disco."""
+        with self._ledger_lock:
+            return list(self.trades_cache)
+
+    def update_open_trade_levels(
+        self, symbol: str, new_sl: Optional[float], new_tp: Optional[float]
+    ) -> bool:
+        """Sincroniza de forma atómica los niveles SL/TP reales de operaciones abiertas en el ledger."""
+        sym_up = symbol.strip().upper()
+        with self._ledger_lock:
+            modified = False
+            for tr in self.trades_cache:
+                if (
+                    str(tr.get("ticker", "")).upper() == sym_up
+                    and tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING"
+                ):
+                    rs = tr.setdefault("risk_and_sizing", {})
+                    if new_sl is not None:
+                        rs["stop_loss_price"] = round(float(new_sl), 2)
+                        modified = True
+                    if new_tp is not None:
+                        rs["take_profit_price"] = round(float(new_tp), 2)
+                        modified = True
+            if modified:
+                self._rewrite_trades_ledger()
+            return modified
+
+    def set_pending_exit_reason(self, symbol: str, reason: str) -> bool:
+        """Persiste en disco el motivo de cierre iniciado por el Guardián antes de cerrar la posición."""
+        sym_up = symbol.strip().upper()
+        with self._ledger_lock:
+            modified = False
+            for tr in self.trades_cache:
+                if (
+                    str(tr.get("ticker", "")).upper() == sym_up
+                    and tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING"
+                ):
+                    tr.setdefault("lifecycle", {})["pending_exit_reason"] = reason
+                    modified = True
+            if modified:
+                self._rewrite_trades_ledger()
+            return modified
 
     def _load_json_dict(self, path: Path) -> dict[str, Any]:
         if path.exists():
@@ -286,7 +369,7 @@ class IndependentAuditAgent:
 
     def _save_json_dict(self, path: Path, data: dict[str, Any]) -> None:
         try:
-            path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
         except Exception as exc:
             logger.error(f"Error escribiendo {path.name}: {exc}")
 
@@ -451,9 +534,9 @@ class IndependentAuditAgent:
         self.strategy_params["last_updated_at"] = datetime.now(timezone.utc).isoformat()
         self.strategy_params["last_updated_by"] = updated_by
         try:
-            STRATEGY_PARAMS_FILE.write_text(
+            _atomic_write_text(
+                STRATEGY_PARAMS_FILE,
                 json.dumps(self.strategy_params, indent=2, ensure_ascii=False),
-                encoding="utf-8",
             )
         except Exception as exc:
             logger.error(f"No se pudo guardar strategy_params.json: {exc}")
@@ -463,9 +546,9 @@ class IndependentAuditAgent:
         self.strategy_params = dict(DEFAULT_STRATEGY_PARAMS)
         self.strategy_params["last_updated_at"] = datetime.now(timezone.utc).isoformat()
         self.strategy_params["last_updated_by"] = "MANUAL_RESET"
-        STRATEGY_PARAMS_FILE.write_text(
+        _atomic_write_text(
+            STRATEGY_PARAMS_FILE,
             json.dumps(self.strategy_params, indent=2, ensure_ascii=False),
-            encoding="utf-8",
         )
         return self.strategy_params
 
@@ -482,11 +565,12 @@ class IndependentAuditAgent:
         return trades
 
     def _rewrite_trades_ledger(self) -> None:
-        try:
-            lines = [json.dumps(t, ensure_ascii=False) for t in self.trades_cache]
-            TRADES_LEDGER_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-        except Exception as exc:
-            logger.error(f"Error guardando trades_ledger.jsonl: {exc}")
+        with self._ledger_lock:
+            try:
+                lines = [json.dumps(t, ensure_ascii=False) for t in self.trades_cache]
+                _atomic_write_text(TRADES_LEDGER_FILE, "\n".join(lines) + ("\n" if lines else ""))
+            except Exception as exc:
+                logger.error(f"Error guardando trades_ledger.jsonl: {exc}")
 
     def _load_json_list(self, path: Path) -> list[dict[str, Any]]:
         if path.exists():
@@ -500,7 +584,7 @@ class IndependentAuditAgent:
 
     def _save_json_list(self, path: Path, data: list[dict[str, Any]]) -> None:
         try:
-            path.write_text(json.dumps(data[:200], indent=2, ensure_ascii=False), encoding="utf-8")
+            _atomic_write_text(path, json.dumps(data[:200], indent=2, ensure_ascii=False))
         except Exception as exc:
             logger.error(f"Error escribiendo {path.name}: {exc}")
 
@@ -681,19 +765,22 @@ class IndependentAuditAgent:
                 "actual_entry_slippage_usd": None,
                 "exit_price": None,
                 "exit_reason": None,
+                "exit_order_id": None,
                 "realized_pnl_usd": None,
                 "realized_pnl_pct": None,
                 "r_multiple_achieved": None,
+                "exit_notified": False,
             },
             "strategy_params_version": self.strategy_params.get("version", 1),
             "ai_advice": opportunity.get("ai_advice"),
         }
 
-        self.trades_cache.insert(0, trade_record)
-        self._rewrite_trades_ledger()
+        with self._ledger_lock:
+            self.trades_cache.insert(0, trade_record)
+            self._rewrite_trades_ledger()
 
-        if self.current_session:
-            self.current_session["trades_opened"] = int(self.current_session.get("trades_opened", 0)) + 1
+            if self.current_session:
+                self.current_session["trades_opened"] = int(self.current_session.get("trades_opened", 0)) + 1
 
         logger.info(
             f"[AUDIT AGENT] Operación registrada: {trade_id} | {trade_record['ticker']} "
@@ -713,20 +800,16 @@ class IndependentAuditAgent:
         "PROFIT_LOCK_MARKET_CLOSE": "Protección de beneficios a mercado (Profit Lock)",
     }
 
-    def _notify_position_closed(self, trade: dict[str, Any]) -> bool:
-        """Envía UNA sola notificación de venta (resultado en $ y %) al webhook de n8n -> Telegram."""
+    def _build_position_closed_payload(self, trade: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Construye el payload de notificación de cierre sin hacer I/O de red."""
         lc = trade.get("lifecycle", {})
         if lc.get("exit_notified") is not False or lc.get("realized_pnl_usd") is None:
-            return False
-        url = os.getenv("N8N_OPPORTUNITY_WEBHOOK_URL", "").strip()
-        if not url:
-            lc["exit_notified"] = True
-            return True
+            return None
         pnl_usd = float(lc["realized_pnl_usd"])
         pnl_pct = float(lc.get("realized_pnl_pct") or 0.0)
         sign = "+" if pnl_usd >= 0 else "-"
         reason = str(lc.get("exit_reason") or "")
-        payload = {
+        return {
             "event": "POSITION_CLOSED",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data": [
@@ -744,6 +827,17 @@ class IndependentAuditAgent:
                 }
             ],
         }
+
+    def _notify_position_closed(self, trade: dict[str, Any]) -> bool:
+        """Envía UNA sola notificación de venta (resultado en $ y %) al webhook de n8n -> Telegram."""
+        payload = self._build_position_closed_payload(trade)
+        if payload is None:
+            return False
+        lc = trade.get("lifecycle", {})
+        url = os.getenv("N8N_OPPORTUNITY_WEBHOOK_URL", "").strip()
+        if not url:
+            lc["exit_notified"] = True
+            return True
         try:
             httpx.post(url, json=payload, timeout=5.0)
             lc["exit_notified"] = True
@@ -753,17 +847,50 @@ class IndependentAuditAgent:
             return False  # exit_notified sigue en False: se reintenta en la próxima conciliación
 
     def reconcile_with_alpaca_orders(self, alpaca_orders: list[dict[str, Any]]) -> int:
-        with self._reconcile_lock:
-            return self._reconcile_impl(alpaca_orders)
+        # 1. Conciliar y persistir en disco dentro del lock (sin bloquear con llamadas HTTP)
+        with self._ledger_lock:
+            updated_count, pending_notifications = self._reconcile_impl(alpaca_orders)
 
-    def _reconcile_impl(self, alpaca_orders: list[dict[str, Any]]) -> int:
+        # 2. Despachar webhooks de cierre FUERA del lock para no congelar escáner ni resumen de cartera
+        if pending_notifications:
+            url = os.getenv("N8N_OPPORTUNITY_WEBHOOK_URL", "").strip()
+            notified_trade_ids: set[str] = set()
+            for trade_id, ticker, payload in pending_notifications:
+                if not url:
+                    notified_trade_ids.add(trade_id)
+                    continue
+                try:
+                    httpx.post(url, json=payload, timeout=5.0)
+                    notified_trade_ids.add(trade_id)
+                except Exception as exc:
+                    logger.warning(f"No se pudo notificar la venta de {ticker}: {exc}")
+
+            if notified_trade_ids:
+                with self._ledger_lock:
+                    marked = 0
+                    for tr in self.trades_cache:
+                        if str(tr.get("trade_id") or "") in notified_trade_ids:
+                            lc = tr.get("lifecycle", {})
+                            if lc.get("exit_notified") is False:
+                                lc["exit_notified"] = True
+                                marked += 1
+                    if marked > 0:
+                        self._rewrite_trades_ledger()
+                        updated_count += marked
+
+        return updated_count
+
+    def _reconcile_impl(
+        self, alpaca_orders: list[dict[str, Any]]
+    ) -> tuple[int, list[tuple[str, str, dict[str, Any]]]]:
         """
         Cruza las órdenes registradas en el libro de auditoría con el estado real en Alpaca
         (incluyendo si saltó la pata de Take Profit o la pata de Stop Loss OCO) para calcular
         el PnL real, el múltiplo R y el motivo exacto de salida.
+        Garantiza conciliación cronológica exacta sin cerrar posiciones nuevas con ventas pasadas.
         """
         if not alpaca_orders:
-            return 0
+            return 0, []
 
         known_order_ids = {str(t.get("alpaca_order_id") or "") for t in self.trades_cache if t.get("alpaca_order_id")}
         updated_count = 0
@@ -830,6 +957,7 @@ class IndependentAuditAgent:
                         "actual_entry_slippage_usd": 0.0,
                         "exit_price": None,
                         "exit_reason": None,
+                        "exit_order_id": None,
                         "realized_pnl_usd": None,
                         "realized_pnl_pct": None,
                         "r_multiple_achieved": None,
@@ -843,18 +971,37 @@ class IndependentAuditAgent:
                 updated_count += 1
 
         if not self.trades_cache:
-            return 0
+            return 0, []
 
         orders_by_id = {str(o.get("id")): o for o in alpaca_orders if o.get("id")}
+        # Recopilar IDs de patas hijas OCO pertenecientes a órdenes Bracket padre para no reusarlas en otro trade
+        bracket_child_ids: set[str] = set()
+        for o in alpaca_orders:
+            for leg in (o.get("legs") or []):
+                if leg.get("id"):
+                    bracket_child_ids.add(str(leg["id"]))
+
+        # Precargar todos los exit_order_id ya consumidos por operaciones históricamente cerradas
+        used_sell_order_ids: set[str] = set()
+        for t in self.trades_cache:
+            ex_id = (t.get("lifecycle") or {}).get("exit_order_id")
+            if ex_id:
+                used_sell_order_ids.add(str(ex_id))
+
         filled_sells = [
             o for o in alpaca_orders
             if str(o.get("side", "")).lower() in ("sell", "orderside.sell")
             and str(o.get("status", "")).lower() in ("filled", "orderstatus.filled")
             and float(o.get("filled_qty") or 0) > 0
+            and str(o.get("id") or "") not in bracket_child_ids
         ]
-        used_sell_order_ids = set()
-        updated_count = 0
+        # Ordenar ventas independientes de más antigua a más reciente (FIFO)
+        filled_sells.sort(
+            key=lambda s: _parse_iso_utc(s.get("filled_at") or s.get("created_at"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
 
+        # Paso 1: Actualizar fills de entrada, patas hijas OCO directas y cancelaciones antes de fill
         for trade in self.trades_cache:
             order_id = str(trade.get("alpaca_order_id") or "")
             alp_ord = orders_by_id.get(order_id)
@@ -890,6 +1037,9 @@ class IndependentAuditAgent:
                         if lifecycle.get("exit_notified") is not True:
                             lifecycle["exit_notified"] = False
                         lifecycle["exit_price"] = exit_px
+                        lifecycle["exit_order_id"] = str(leg.get("id") or "") or None
+                        if lifecycle["exit_order_id"]:
+                            used_sell_order_ids.add(lifecycle["exit_order_id"])
                         lifecycle["exit_reason"] = (
                             "TAKE_PROFIT_OCO_HIT" if "limit" in leg_type else "STOP_LOSS_OCO_HIT"
                         )
@@ -909,47 +1059,76 @@ class IndependentAuditAgent:
                     trade["closed_at"] = datetime.now(timezone.utc).isoformat()
                     updated_count += 1
 
-            # Si las legs fueron reemplazadas/modificadas o la orden de compra original ya no está en el snapshot reciente
-            if (
-                lifecycle.get("state") == "OPEN_OR_PENDING"
-                and lifecycle.get("filled_avg_price") is not None
-            ):
-                entry_px = float(lifecycle["filled_avg_price"])
-                for sell_ord in filled_sells:
-                    sell_id = str(sell_ord.get("id"))
-                    if sell_id in used_sell_order_ids:
+        # Paso 2: Emparejar ventas independientes (reemplazos OCO / cierres a mercado del Guardián)
+        # en orden cronológico ascendente (FIFO) exigiendo sell_dt >= opened_dt para impedir falsos cierres.
+        open_filled_trades = [
+            tr for tr in self.trades_cache
+            if tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING"
+            and tr.get("lifecycle", {}).get("filled_avg_price") is not None
+        ]
+        open_filled_trades.sort(
+            key=lambda tr: _parse_iso_utc(tr.get("opened_at"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
+
+        for trade in open_filled_trades:
+            lifecycle = trade["lifecycle"]
+            shares = int(trade["risk_and_sizing"]["shares"] or 0)
+            risk_per_share = float(trade["risk_and_sizing"]["risk_per_share"] or 1.0)
+            entry_px = float(lifecycle["filled_avg_price"])
+            trade_opened_dt = _parse_iso_utc(trade.get("opened_at"))
+            trade_sym = str(trade.get("ticker") or "").upper()
+
+            for sell_ord in filled_sells:
+                sell_id = str(sell_ord.get("id") or "")
+                if not sell_id or sell_id in used_sell_order_ids:
+                    continue
+                if str(sell_ord.get("symbol") or "").upper() != trade_sym:
+                    continue
+                sell_dt = _parse_iso_utc(sell_ord.get("filled_at") or sell_ord.get("created_at"))
+                if trade_opened_dt is not None:
+                    # Regla estricta: una venta sin fecha válida o anterior a la apertura JAMÁS puede cerrar esta compra
+                    if sell_dt is None or sell_dt < (trade_opened_dt - timedelta(seconds=2)):
                         continue
-                    if str(sell_ord.get("symbol")) == str(trade.get("ticker")):
-                        sell_qty = float(sell_ord.get("filled_qty") or 0)
-                        if sell_qty >= shares:
-                            exit_px = float(sell_ord.get("filled_avg_price") or entry_px)
-                            pnl_usd = round((exit_px - entry_px) * shares, 2)
-                            pnl_pct = round(((exit_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
-                            r_mult = round((exit_px - entry_px) / risk_per_share, 2) if risk_per_share > 0 else 0.0
+                sell_qty = float(sell_ord.get("filled_qty") or 0)
+                if sell_qty >= shares:
+                    exit_px = float(sell_ord.get("filled_avg_price") or entry_px)
+                    pnl_usd = round((exit_px - entry_px) * shares, 2)
+                    pnl_pct = round(((exit_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+                    r_mult = round((exit_px - entry_px) / risk_per_share, 2) if risk_per_share > 0 else 0.0
 
-                            lifecycle["state"] = "CLOSED"
-                            lifecycle["exit_notified"] = False
-                            lifecycle["exit_price"] = exit_px
-                            lifecycle["exit_reason"] = (
-                                lifecycle.get("pending_exit_reason")
-                                or ("TAKE_PROFIT_LIMIT_FILLED" if exit_px >= entry_px else "STOP_LOSS_STOP_FILLED")
-                            )
-                            lifecycle["realized_pnl_usd"] = pnl_usd
-                            lifecycle["realized_pnl_pct"] = pnl_pct
-                            lifecycle["r_multiple_achieved"] = r_mult
-                            trade["closed_at"] = str(sell_ord.get("filled_at") or sell_ord.get("created_at") or datetime.now(timezone.utc).isoformat())
-                            used_sell_order_ids.add(sell_id)
-                            updated_count += 1
-                            break
+                    lifecycle["state"] = "CLOSED"
+                    lifecycle["exit_notified"] = False
+                    lifecycle["exit_price"] = exit_px
+                    lifecycle["exit_order_id"] = sell_id
+                    lifecycle["exit_reason"] = (
+                        lifecycle.get("pending_exit_reason")
+                        or ("TAKE_PROFIT_LIMIT_FILLED" if exit_px >= entry_px else "STOP_LOSS_STOP_FILLED")
+                    )
+                    lifecycle["realized_pnl_usd"] = pnl_usd
+                    lifecycle["realized_pnl_pct"] = pnl_pct
+                    lifecycle["r_multiple_achieved"] = r_mult
+                    trade["closed_at"] = str(
+                        sell_ord.get("filled_at")
+                        or sell_ord.get("created_at")
+                        or datetime.now(timezone.utc).isoformat()
+                    )
+                    used_sell_order_ids.add(sell_id)
+                    updated_count += 1
+                    break
 
+        pending_notifications: list[tuple[str, str, dict[str, Any]]] = []
         for trade in self.trades_cache:
-            if self._notify_position_closed(trade):
-                updated_count += 1
+            payload = self._build_position_closed_payload(trade)
+            if payload is not None:
+                pending_notifications.append(
+                    (str(trade.get("trade_id") or ""), str(trade.get("ticker") or ""), payload)
+                )
 
         if updated_count > 0:
             self._apply_breakeven_plus_to_active_runners()
             self._rewrite_trades_ledger()
-        return updated_count
+        return updated_count, pending_notifications
 
     def _apply_breakeven_plus_to_active_runners(self) -> None:
         """Si un tramo ha cerrado con beneficio (TP1), busca tramos hermanos activos y blinda su SL a Breakeven+."""
@@ -1794,6 +1973,12 @@ class IndependentAuditAgent:
             curr_px = float(pos.get("current_price") or entry_px)
             curr_sl = float(pos.get("stop_loss_price") or 0.0) if pos.get("stop_loss_price") else None
             curr_tp = float(pos.get("take_profit_price") or 0.0) if pos.get("take_profit_price") else None
+            has_live_broker_sl = bool(pos.get("has_live_broker_sl", curr_sl is not None))
+            fallback_sl = (
+                float(pos.get("fallback_stop_loss_price"))
+                if pos.get("fallback_stop_loss_price") is not None
+                else curr_sl
+            )
             unrealized_pl = float(pos.get("unrealized_pl") or 0.0)
             unrealized_plpc = float(pos.get("unrealized_plpc") or 0.0)
 
@@ -1809,9 +1994,15 @@ class IndependentAuditAgent:
             sec_data = daily_map.get(sec_etf, soxx_data)
 
             # Encontrar fecha de apertura en el libro de operaciones (por defecto 2026-10-17)
+            trades_snapshot = self.get_trades_snapshot()
             entry_date_str = "2026-10-17"
-            initial_risk_per_share = round(entry_px - curr_sl, 2) if (curr_sl and entry_px > curr_sl) else round(entry_px * 0.042, 2)
-            for tr in self.trades_cache:
+            sl_ref_for_risk = curr_sl or fallback_sl
+            initial_risk_per_share = (
+                round(entry_px - sl_ref_for_risk, 2)
+                if (sl_ref_for_risk and entry_px > sl_ref_for_risk)
+                else round(entry_px * 0.042, 2)
+            )
+            for tr in trades_snapshot:
                 if str(tr.get("ticker", "")).upper() == sym and tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING":
                     opened_iso = str(tr.get("opened_at") or "")
                     if len(opened_iso) >= 10:
@@ -1825,7 +2016,7 @@ class IndependentAuditAgent:
             banked_defensive_profit_usd = 0.0
             banked_defensive_shares = 0
             banked_defensive_exit_price: Optional[float] = None
-            for tr in self.trades_cache:
+            for tr in trades_snapshot:
                 if str(tr.get("ticker", "")).upper() != sym:
                     continue
                 lc = tr.get("lifecycle", {})
@@ -2022,7 +2213,7 @@ class IndependentAuditAgent:
                     qty=qty,
                     entry_price=entry_px,
                     current_price=curr_px,
-                    current_sl=curr_sl,
+                    current_sl=curr_sl if has_live_broker_sl else None,
                     current_tp=curr_tp,
                     peak_price=peak_px,
                     initial_risk_per_share=initial_risk_per_share,
@@ -2032,6 +2223,8 @@ class IndependentAuditAgent:
                     params=self.strategy_params,
                     rsi2_daily=rsi2_daily_live,
                     days_held=days_held,
+                    has_live_broker_sl=has_live_broker_sl,
+                    fallback_sl=fallback_sl,
                 )
                 action_type = guardian_res["action_type"]
                 regime_code = guardian_res["regime_code"]

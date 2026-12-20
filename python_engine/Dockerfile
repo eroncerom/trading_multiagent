@@ -12,5 +12,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY ./app /app
 
-# Arranca FastAPI con recarga automática al editar código
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# Arranca FastAPI en modo seguro sin recarga abrupta en caliente sobre órdenes OCO vivas
+CMD ["sh", "-c", "if [ \"$UVICORN_RELOAD\" = \"true\" ]; then exec uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude 'audit_data/*' --reload-exclude '*.json' --reload-exclude '*.jsonl'; else exec uvicorn main:app --host 0.0.0.0 --port 8000; fi"]

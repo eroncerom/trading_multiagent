@@ -101,6 +101,8 @@ def evaluate_position_guardian(
     now_utc: Optional[datetime] = None,
     rsi2_daily: Optional[float] = None,
     days_held: float = 0.0,
+    has_live_broker_sl: bool = True,
+    fallback_sl: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Evalúa una posición abierta bajo el Escudo Progresivo de 3 Escalones (50% / 70% / 85% hacia el TP):
@@ -271,9 +273,48 @@ def evaluate_position_guardian(
             f"El Stop Loss sube a ${target_sl:.2f} (Entrada + comisiones + colchón neto): imposible pasar a pérdidas."
         )
 
+    if not has_live_broker_sl and target_sl is None:
+        base_rearm_sl = (
+            round(float(fallback_sl), 2)
+            if (fallback_sl is not None and 0 < float(fallback_sl) < entry_price)
+            else round(max(0.01, entry_price - risk_ps), 2)
+        )
+        if current_price <= base_rearm_sl + 0.01 and in_regular_session:
+            return {
+                "action_type": "CLOSE_IMMEDIATELY",
+                "action_required": True,
+                "regime_code": "ORPHAN_SL_BREACH_CLOSE",
+                "urgency": "HIGH",
+                "recommended_sl": None,
+                "recommended_tp": current_tp or effective_tp,
+                "headline": f"Cierre de Emergencia en {symbol}: posición sin Stop Loss en Alpaca bajo nivel ${base_rearm_sl:.2f}",
+                "why_proposed": (
+                    f"{symbol} carece de orden Stop Loss viva en Alpaca y el precio actual (${current_price:.2f}) "
+                    f"ya perforó el nivel de protección (${base_rearm_sl:.2f}). Se cierra a mercado de inmediato."
+                ),
+                "action_summary": f"Cerrar {symbol} a mercado por posición huérfana bajo Stop Loss.",
+                "quantitative_evidence": evidence,
+            }
+        safe_rearm_sl = round(min(base_rearm_sl, current_price - 0.04), 2) if current_price > 0.10 else base_rearm_sl
+        return {
+            "action_type": "ADJUST_SL",
+            "action_required": True,
+            "regime_code": "ORPHAN_POSITION_REARM_OCO",
+            "urgency": "HIGH",
+            "recommended_sl": safe_rearm_sl,
+            "recommended_tp": current_tp or effective_tp,
+            "headline": f"Rearmado OCO Urgente en {symbol}: posición sin Stop Loss activo en Alpaca (SL ${safe_rearm_sl:.2f})",
+            "why_proposed": (
+                f"{symbol} está abierta en Alpaca sin ninguna orden Stop Loss viva en el servidor del bróker. "
+                f"Se rearma de inmediato el par OCO con SL ${safe_rearm_sl:.2f} y TP ${(current_tp or effective_tp):.2f}."
+            ),
+            "action_summary": f"Rearmar Stop Loss/TP OCO en Alpaca para {symbol} (SL ${safe_rearm_sl:.2f}).",
+            "quantitative_evidence": evidence,
+        }
+
     if target_sl is not None:
         final_sl = round(max(current_sl or 0.0, target_sl), 2)
-        sl_needs_upgrade = (current_sl is None) or ((final_sl - current_sl) >= 0.05)
+        sl_needs_upgrade = (not has_live_broker_sl) or (current_sl is None) or ((final_sl - current_sl) >= 0.05)
 
         if sl_needs_upgrade:
             # Red de seguridad anti-rebote: si el precio ya cayó por debajo del nuevo SL antes de actualizarse en Alpaca
@@ -385,8 +426,8 @@ def cancel_all_open_orders_for_symbol_sync(client: Any, symbol: str, only_sells:
                         pass
 
     if cancelled_ids:
-        for _ in range(10):
-            time.sleep(0.05)
+        for _ in range(20):
+            time.sleep(0.10)
             try:
                 rem = client.get_orders(
                     filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol], limit=20, nested=False)

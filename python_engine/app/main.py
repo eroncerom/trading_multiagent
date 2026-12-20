@@ -317,15 +317,134 @@ from three_tricks_engine import (
 from technical_agent import evaluate_dual_gate, evaluate_technical_gate
 
 
-def _in_ny_opening_cooldown(opening_cooldown_mins: int) -> bool:
+_ALPACA_CLOCK_CACHE: dict[str, Any] = {"fetched_at": 0.0, "is_open": None}
+
+
+def _in_ny_opening_cooldown(opening_cooldown_mins: int, now_utc: Optional[datetime] = None) -> bool:
     """Devuelve True durante los primeros N minutos desde las 09:30 ET en sesión regular."""
     if opening_cooldown_mins <= 0:
         return False
-    dt_ny = datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    dt_ny = (now_utc or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
     if dt_ny.weekday() >= 5:
         return False
     mins_ny = dt_ny.hour * 60 + dt_ny.minute
     return (9 * 60 + 30) <= mins_ny < (9 * 60 + 30 + opening_cooldown_mins)
+
+
+def _get_ny_market_session_state(
+    opening_cooldown_mins: int = 15,
+    now_utc: Optional[datetime] = None,
+    use_alpaca_clock: bool = True,
+) -> dict[str, Any]:
+    """
+    Determina si la sesión regular de NYSE/NASDAQ está abierta para compras automáticas:
+    - Comprueba día laborable y ventana 09:30-16:00 ET (evitando entradas en fines de semana/noches).
+    - Cuando Alpaca está conectado (y no se inyecta `now_utc` de test), consulta `client.get_clock().is_open`
+      con caché de 60 s para cubrir automáticamente festivos oficiales de EE.UU. y medias sesiones.
+    - Aplica además el enfriamiento de apertura (`09:30` + `opening_cooldown_mins`).
+    """
+    dt_utc = now_utc or datetime.now(timezone.utc)
+    dt_ny = dt_utc.astimezone(ZoneInfo("America/New_York"))
+    mins_ny = dt_ny.hour * 60 + dt_ny.minute
+    is_weekday = dt_ny.weekday() < 5
+    wall_regular_open = bool(is_weekday and (9 * 60 + 30) <= mins_ny < (16 * 60))
+    near_close_eod = bool(is_weekday and mins_ny >= (15 * 60 + 58))
+    in_opening_cooldown = _in_ny_opening_cooldown(opening_cooldown_mins, now_utc=dt_utc)
+
+    broker_is_open: Optional[bool] = None
+    if use_alpaca_clock and now_utc is None:
+        now_mono = time.monotonic()
+        if (now_mono - float(_ALPACA_CLOCK_CACHE["fetched_at"])) >= 60.0:
+            try:
+                client, is_configured, _ = get_alpaca_trading_client()
+                if is_configured and client is not None:
+                    clk = client.get_clock()
+                    _ALPACA_CLOCK_CACHE["is_open"] = bool(getattr(clk, "is_open", wall_regular_open))
+                    _ALPACA_CLOCK_CACHE["fetched_at"] = now_mono
+            except Exception as clk_exc:
+                logger.debug(f"No se pudo consultar clock de Alpaca (usando reloj NY): {clk_exc}")
+        broker_is_open = _ALPACA_CLOCK_CACHE["is_open"]
+
+    market_open = bool(wall_regular_open and (broker_is_open is not False))
+    can_auto_trade = bool(market_open and not in_opening_cooldown and not near_close_eod)
+
+    if not market_open:
+        reason = f"Mercado NY cerrado ({dt_ny.strftime('%a %H:%M')} ET): compras automáticas en espera."
+    elif in_opening_cooldown:
+        reason = f"Protección de apertura NY (primeros {opening_cooldown_mins} min tras 09:30 ET)."
+    elif near_close_eod:
+        reason = f"Cierre inminente de Wall Street ({dt_ny.strftime('%H:%M')} ET): no se abren nuevas entradas."
+    else:
+        reason = f"Sesión regular NY abierta ({dt_ny.strftime('%H:%M')} ET)."
+
+    return {
+        "market_open": market_open,
+        "can_auto_trade": can_auto_trade,
+        "in_opening_cooldown": in_opening_cooldown,
+        "near_close_eod": near_close_eod,
+        "ny_time_str": dt_ny.strftime("%Y-%m-%d %H:%M ET"),
+        "reason": reason,
+    }
+
+
+def _cancel_open_buy_orders_sync(
+    max_age_minutes: Optional[int] = None,
+    force_all: bool = False,
+) -> list[str]:
+    """
+    Cancela órdenes padre de COMPRA aún sin llenar (filled_qty == 0) en Alpaca:
+    - `force_all=True`: al saltar el Circuit Breaker del 4% o tras cierre de Wall Street.
+    - `max_age_minutes`: cancela compras pendientes que superen el TTL sin llenarse.
+    Nunca toca órdenes de venta ni patas OCO de protección de posiciones ya abiertas.
+    """
+    client, is_configured, _ = get_alpaca_trading_client()
+    if not is_configured or client is None:
+        return []
+
+    cancelled: list[str] = []
+    try:
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        open_orders = client.get_orders(
+            filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100, nested=False)
+        )
+        now_utc = datetime.now(timezone.utc)
+        for o in open_orders or []:
+            side_str = str(getattr(o.side, "value", o.side)).lower()
+            if "buy" not in side_str:
+                continue
+            filled_qty = float(getattr(o, "filled_qty", 0) or 0)
+            if filled_qty > 0:
+                continue
+
+            should_cancel = bool(force_all)
+            if not should_cancel and max_age_minutes is not None and max_age_minutes > 0:
+                created_raw = getattr(o, "created_at", None)
+                if created_raw is not None:
+                    try:
+                        created_dt = (
+                            created_raw
+                            if isinstance(created_raw, datetime)
+                            else datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+                        )
+                        if created_dt.tzinfo is None:
+                            created_dt = created_dt.replace(tzinfo=timezone.utc)
+                        age_mins = (now_utc - created_dt.astimezone(timezone.utc)).total_seconds() / 60.0
+                        if age_mins >= float(max_age_minutes):
+                            should_cancel = True
+                    except Exception:
+                        pass
+
+            if should_cancel:
+                try:
+                    client.cancel_order_by_id(o.id)
+                    cancelled.append(f"{getattr(o, 'symbol', '?')}:{o.id}")
+                except Exception as c_exc:
+                    logger.debug(f"No se pudo cancelar compra pendiente {o.id}: {c_exc}")
+    except Exception as exc:
+        logger.warning(f"Error revisando compras abiertas para cancelación: {exc}")
+    return cancelled
 
 
 def analyze_single_ticker_df(
@@ -470,13 +589,16 @@ def analyze_single_ticker_df(
 
     # Si la entrada viene de figura chartista confirmada, respetar el nivel de invalidación estructural
     # siempre que quede dentro de un riesgo razonable, y acotar TP con el objetivo proyectado si es más conservador
+    pattern_locked_levels = False
     if best_pattern and tech_eval.get("pattern_status") == "CONFIRMED":
         pat_inv = float(best_pattern.get("invalidation_price") or 0.0)
         if 0 < pat_inv < entry_px and ((entry_px - pat_inv) / entry_px) <= float(params.get("max_sl_price_pct", 0.08)):
             stop_loss = max(stop_loss, round(pat_inv, 2))
+            pattern_locked_levels = True
         pat_target = float(best_pattern.get("projected_target") or 0.0)
         if pat_target > entry_px:
             take_profit = round(min(max(take_profit, pat_target), entry_px * (1.0 + float(params.get("max_single_swing_gain_pct", 0.25)))), 2)
+            pattern_locked_levels = True
 
     snapshot = {
         "ticker": ticker,
@@ -552,6 +674,7 @@ def analyze_single_ticker_df(
         "entry_price": round(entry_px, 2),
         "stop_loss_price": stop_loss,
         "take_profit_price": take_profit,
+        "pattern_locked_levels": pattern_locked_levels,
         "ema_20": daily["ema_20"],
         "ema20_slope_pct": daily["ema20_slope_pct"],
         "sma_50": daily["sma_50"],
@@ -1438,11 +1561,11 @@ class AutonomousScannerWorker:
                 self.alpaca_baseline_equity = last_eq
             virtual_base = audit_agent.strategy_params.get("virtual_portfolio_base")
             if virtual_base is not None and float(virtual_base) > 0:
-                audit_agent.trades_cache = audit_agent._load_trades_ledger()
+                trades_snap = audit_agent.get_trades_snapshot()
                 # El valor de cartera neto es la base inicial + PnL realizado acumulado de operaciones cerradas + PnL latente (no realizado)
                 closed_pnl = sum(
                     float(t.get("lifecycle", {}).get("realized_pnl_usd") or 0.0)
-                    for t in audit_agent.trades_cache
+                    for t in trades_snap
                     if t.get("lifecycle", {}).get("realized_pnl_usd") is not None
                 )
                 unrealized_pnl = float(acct_info.get("unrealized_pnl", 0.0))
@@ -1517,6 +1640,7 @@ class AutonomousScannerWorker:
 
         self._stop_event.clear()
         self.running = True
+        trigger_agent.is_running = True
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._task = asyncio.create_task(self._run_loop())
         mode_label = (
@@ -1541,6 +1665,7 @@ class AutonomousScannerWorker:
             }
 
         self.running = False
+        trigger_agent.is_running = False
         self.last_stop_reason = reason
         self._session_end_monotonic = None
         self.session_ends_at = None
@@ -1595,7 +1720,7 @@ class AutonomousScannerWorker:
         return any(
             str(t.get("ticker", "")).upper() == ticker
             and t.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING"
-            for t in audit_agent.trades_cache
+            for t in audit_agent.get_trades_snapshot()
         )
 
     async def execute_single_pass(self) -> list[dict[str, Any]]:
@@ -1633,8 +1758,12 @@ class AutonomousScannerWorker:
                     f"CIRCUIT_BREAKER_4PCT_LOSS_REACHED "
                     f"(Caída={drawdown_state['drawdown_pct']}% >= Límite={drawdown_state['limit_pct']}%)"
                 )
-                logger.critical(f"[CORTAFUEGOS 4%] {stop_msg}. Parando sistema y auditando...")
+                logger.critical(f"[CORTAFUEGOS 4%] {stop_msg}. Cancelando compras pendientes, parando sistema y auditando...")
+                cancelled_buys = await asyncio.to_thread(_cancel_open_buy_orders_sync, None, True)
+                if cancelled_buys:
+                    logger.warning(f"[CORTAFUEGOS 4%] Canceladas {len(cancelled_buys)} órdenes de compra abiertas: {cancelled_buys}")
                 self.running = False
+                trigger_agent.is_running = False
                 self.last_stop_reason = stop_msg
                 self._stop_event.set()
                 self.last_audit_report = await asyncio.to_thread(
@@ -1681,6 +1810,52 @@ class AutonomousScannerWorker:
             new_for_webhook: list[dict[str, Any]] = []
             auto_buy_events: list[dict[str, Any]] = []
 
+            # Pre-cálculo único de sesión NY, cupo real (posiciones + compras OPEN) y efectivo libre para FULL_AUTO
+            params_pass = audit_agent.strategy_params
+            max_conc = int(params_pass.get("max_concurrent_positions", 6))
+            full_auto_session_state: Optional[dict[str, Any]] = None
+            occupied_symbols: set[str] = set()
+            available_cash_usd: float = float(self.portfolio_value)
+            market_closed_logged = False
+
+            if self.execution_mode == "FULL_AUTO" and found_list:
+                opening_cd = int(params_pass.get("intraday_opening_cooldown_minutes", 15))
+                full_auto_session_state = await asyncio.to_thread(_get_ny_market_session_state, opening_cd)
+                open_pos_snap = await get_alpaca_positions()
+                open_ord_snap = await get_alpaca_orders(status="open")
+                acct_cash_snap = await asyncio.to_thread(fetch_alpaca_account_sync)
+
+                committed_capital = 0.0
+                for p in open_pos_snap.get("positions") or []:
+                    psym = str(p.get("symbol", "")).upper()
+                    if psym:
+                        occupied_symbols.add(psym)
+                    committed_capital += abs(float(p.get("market_value") or 0.0))
+
+                for o in open_ord_snap.get("orders") or []:
+                    oside = str(o.get("side", "")).lower()
+                    ostatus = str(o.get("status", "")).lower()
+                    if "buy" in oside and ostatus in ("new", "accepted", "pending_new", "partially_filled", "held", "open"):
+                        osym = str(o.get("symbol", "")).upper()
+                        if osym:
+                            occupied_symbols.add(osym)
+                        rem_qty = max(0.0, float(o.get("qty") or 0.0) - float(o.get("filled_qty") or 0.0))
+                        lim_px = float(o.get("limit_price") or o.get("filled_avg_price") or 0.0)
+                        committed_capital += rem_qty * lim_px
+
+                virtual_base = params_pass.get("virtual_portfolio_base")
+                if virtual_base is not None and float(virtual_base) > 0:
+                    virtual_free = max(0.0, float(self.portfolio_value) - committed_capital)
+                    if acct_cash_snap.get("connected"):
+                        broker_bp = max(0.0, float(acct_cash_snap.get("buying_power") or virtual_free))
+                        available_cash_usd = round(min(virtual_free, broker_bp), 2)
+                    else:
+                        available_cash_usd = round(virtual_free, 2)
+                elif acct_cash_snap.get("connected"):
+                    available_cash_usd = round(max(0.0, float(acct_cash_snap.get("buying_power") or 0.0)), 2)
+                else:
+                    available_cash_usd = round(max(0.0, float(self.portfolio_value) - committed_capital), 2)
+
             for opp in found_list:
                 ticker = opp["ticker"]
                 existing = self.active_opportunities.get(ticker)
@@ -1692,7 +1867,9 @@ class AutonomousScannerWorker:
                 )
 
                 # Posición u orden ya activa en este ticker: no se vuelve a proponer NI notificar nada.
-                already_exposed = await asyncio.to_thread(self._has_open_exposure_in_ticker, ticker)
+                already_exposed = (ticker in occupied_symbols) or (
+                    await asyncio.to_thread(self._has_open_exposure_in_ticker, ticker)
+                )
                 if already_exposed:
                     self.active_opportunities.pop(ticker, None)
                     zero_loss_signal_bus.mark_executed(ticker)
@@ -1701,6 +1878,7 @@ class AutonomousScannerWorker:
                 # El 9º Subagente Disparador (TriggerExecutionAgent) calcula al céntimo niveles de SL, TP, Breakeven y Sizing
                 params = audit_agent.strategy_params
                 opp = trigger_agent.enrich_opportunity(opp, self.portfolio_value, params)
+                opp["ai_thesis"] = build_ai_thesis(opp)
                 if not opp.get("sizing_viable", False):
                     logger.info(
                         f"[TRIGGER VETO] Señal en {ticker} descartada por filtro de asimetría/riesgo: "
@@ -1717,17 +1895,74 @@ class AutonomousScannerWorker:
                     opp["ai_advice"] = carried
 
                 if self.execution_mode == "FULL_AUTO":
-                    # Límite de posiciones concurrentes (H4: máx 6 posiciones simultáneas)
-                    max_conc = int(params.get("max_concurrent_positions", 6))
-                    open_pos_snap = await get_alpaca_positions()
-                    current_open_cnt = len(open_pos_snap.get("positions") or [])
-                    if current_open_cnt >= max_conc:
+                    # Guardarraíl 1: Prohibido despachar compras automáticas fuera de sesión regular NY (salvo force_test_signal)
+                    if (
+                        full_auto_session_state is not None
+                        and not full_auto_session_state["can_auto_trade"]
+                        and not self.force_test_signal
+                    ):
+                        opp["status"] = (
+                            "OPENING_COOLDOWN_STANDBY"
+                            if full_auto_session_state["in_opening_cooldown"]
+                            else "MARKET_CLOSED_STANDBY"
+                        )
+                        opp["rejection_reason"] = full_auto_session_state["reason"]
+                        self.active_opportunities[ticker] = opp
+                        if not market_closed_logged:
+                            logger.info(f"[FULL_AUTO HORARIO NY] {full_auto_session_state['reason']}")
+                            market_closed_logged = True
+                        continue
+
+                    # Guardarraíl 2: Límite de posiciones concurrentes (cuenta posiciones llenadas + órdenes BUY abiertas + ejecutadas en este barrido)
+                    if len(occupied_symbols) >= max_conc:
                         opp["status"] = "SLOT_CAP_REACHED"
                         self.active_opportunities[ticker] = opp
                         logger.info(
-                            f"[CUPO CARTERA] {ticker} en espera: {current_open_cnt}/{max_conc} posiciones abiertas."
+                            f"[CUPO CARTERA] {ticker} en espera: {len(occupied_symbols)}/{max_conc} plazas ocupadas (posiciones + compras abiertas)."
                         )
                         continue
+
+                    # Guardarraíl 3: Efectivo disponible (respeta cartera virtual y buying power real)
+                    sizing = opp.get("order_sizing") or {}
+                    entry_px_eval = float(opp["entry_price"])
+                    sl_val = float(opp.get("stop_loss_price") or sizing.get("stop_loss_price") or opp.get("provisional_stop_loss", 0.0))
+                    tp_val = float(opp.get("take_profit_price") or sizing.get("take_profit_price") or opp.get("provisional_take_profit", 0.0))
+                    shares_val = int(sizing.get("shares_to_buy") or opp.get("shares") or 1)
+                    needed_cash = round(shares_val * entry_px_eval, 2)
+                    if needed_cash > available_cash_usd:
+                        affordable_shares = math.floor(available_cash_usd / max(0.01, entry_px_eval))
+                        if affordable_shares < 1:
+                            opp["status"] = "INSUFFICIENT_CASH_STANDBY"
+                            opp["rejection_reason"] = (
+                                f"Efectivo disponible insuficiente (${available_cash_usd:.2f} < ${needed_cash:.2f} requeridos)."
+                            )
+                            self.active_opportunities[ticker] = opp
+                            logger.info(
+                                f"[CAPITAL CARTERA] {ticker} en espera: efectivo libre ${available_cash_usd:.2f} < ${needed_cash:.2f}."
+                            )
+                            continue
+                        # Revalidar viabilidad matemática (comisiones y beneficio neto mínimo) con las acciones ajustadas al efectivo
+                        recheck = trigger_agent.calculate_position_sizing(
+                            portfolio_value=min(self.portfolio_value, available_cash_usd / max(0.01, float(params.get("max_position_allocation_pct", 0.25)))),
+                            entry_price=entry_px_eval,
+                            stop_loss_price=sl_val,
+                            take_profit_price=tp_val,
+                            strategy_params=params,
+                        )
+                        if not recheck["viable"] or int(recheck["shares_to_buy"]) < 1 or (int(recheck["shares_to_buy"]) * entry_px_eval) > available_cash_usd:
+                            opp["status"] = "INSUFFICIENT_CASH_STANDBY"
+                            opp["rejection_reason"] = (
+                                recheck.get("rejection_reason")
+                                or f"Efectivo libre (${available_cash_usd:.2f}) insuficiente para mantener ratio neto viable."
+                            )
+                            self.active_opportunities[ticker] = opp
+                            continue
+                        shares_val = int(recheck["shares_to_buy"])
+                        opp["order_sizing"] = recheck
+                        opp["financial_metrics"] = recheck["financial_metrics"]
+                        opp["shares_to_buy"] = shares_val
+                        opp["ai_thesis"] = build_ai_thesis(opp)
+                        needed_cash = round(shares_val * entry_px_eval, 2)
 
                     # Puerta Dual Defensiva (AND estricto fail-closed): Fundamental OK + Técnico OK
                     if params.get("ai_gate_full_auto", True):
@@ -1752,14 +1987,10 @@ class AutonomousScannerWorker:
                             self.active_opportunities[ticker] = opp
                             logger.info(f"[PUERTA DUAL] Entrada automática en {ticker} bloqueada ({dual['status']}): {dual['reason']}")
                             continue
-                    sizing = opp.get("order_sizing") or {}
-                    sl_val = float(opp.get("stop_loss_price") or sizing.get("stop_loss_price") or opp.get("provisional_stop_loss", 0.0))
-                    tp_val = float(opp.get("take_profit_price") or sizing.get("take_profit_price") or opp.get("provisional_take_profit", 0.0))
-                    shares_val = int(sizing.get("shares_to_buy") or opp.get("shares") or 1)
                     auto_req = ExecuteOrderRequest(
                         ticker=ticker,
                         shares=shares_val,
-                        entry_limit_price=float(opp["entry_price"]),
+                        entry_limit_price=entry_px_eval,
                         stop_loss_price=sl_val,
                         take_profit_price=tp_val,
                         order_type="marketable_limit",
@@ -1767,6 +1998,8 @@ class AutonomousScannerWorker:
                     )
                     exec_res = await asyncio.to_thread(submit_bracket_order_sync, auto_req)
                     if exec_res.get("status") in ("LIVE_PAPER_BRACKET_SENT", "SIMULATED_BRACKET_SENT"):
+                        occupied_symbols.add(ticker)
+                        available_cash_usd = round(max(0.0, available_cash_usd - needed_cash), 2)
                         self.auto_executed_tickers_cooldown[ticker] = now_ts
                         opp["status"] = "AUTO_EXECUTED_BRACKET_OCO"
                         opp["execution"] = exec_res
@@ -1785,13 +2018,12 @@ class AutonomousScannerWorker:
                         # La compra ya está hecha: fuera de la bandeja y del bus (nunca más se notifica como propuesta)
                         self.active_opportunities.pop(ticker, None)
                         zero_loss_signal_bus.mark_executed(ticker)
-                        entry_px = float(opp["entry_price"])
                         auto_buy_events.append(
                             {
                                 "ticker": ticker,
                                 "shares": shares_val,
-                                "entry_price": round(entry_px, 2),
-                                "total_amount": round(shares_val * entry_px, 2),
+                                "entry_price": round(entry_px_eval, 2),
+                                "total_amount": round(shares_val * entry_px_eval, 2),
                                 "stop_loss_price": round(sl_val, 2),
                                 "take_profit_price": round(tp_val, 2),
                             }
@@ -2016,13 +2248,26 @@ async def _always_on_position_guardian_loop(stop_evt: asyncio.Event) -> None:
                 # Si el scanner activo acaba de ejecutar el ciclo del Guardián hace < 10s, evitamos duplicar llamadas
                 elapsed_since_last = time.monotonic() - float(_GUARDIAN_BG_STATE.get("last_check_monotonic", 0.0))
                 if elapsed_since_last >= 10.0:
+                    # Limpiar compras padre GTC sin llenar tras cierre de Wall Street o tras superar su TTL (45 min)
+                    sess_st = await asyncio.to_thread(_get_ny_market_session_state, 0)
+                    unfilled_ttl = int(audit_agent.strategy_params.get("unfilled_buy_ttl_minutes", 45))
+                    stale_cancelled = await asyncio.to_thread(
+                        _cancel_open_buy_orders_sync,
+                        unfilled_ttl,
+                        bool(not sess_st["market_open"] or sess_st["near_close_eod"]),
+                    )
+                    if stale_cancelled:
+                        logger.info(
+                            f"[GUARDIÁN 24/7] Canceladas {len(stale_cancelled)} compras pendientes sin llenar: {stale_cancelled}"
+                        )
+
                     pos_snap = await get_alpaca_positions()
                     has_live_pos = len(pos_snap.get("positions") or []) > 0
                     has_local_open = any(
                         t.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING"
-                        for t in audit_agent.trades_cache
+                        for t in audit_agent.get_trades_snapshot()
                     )
-                    if has_live_pos or has_local_open:
+                    if has_live_pos or has_local_open or stale_cancelled:
                         if has_live_pos:
                             actions = await _run_auto_position_guardian_cycle()
                             _GUARDIAN_BG_STATE["last_actions_applied"] = len(actions)
@@ -2579,7 +2824,7 @@ async def _get_enriched_active_positions_for_audit() -> list[dict[str, Any]]:
 
         # Respaldo desde el libro local si Alpaca devolvió una orden padre antigua fuera de ventana
         local_open_by_sym: dict[str, dict[str, Any]] = {}
-        for tr in audit_agent.trades_cache:
+        for tr in audit_agent.get_trades_snapshot():
             if tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING":
                 tk = str(tr.get("ticker", "")).upper()
                 if tk and tk not in local_open_by_sym:
@@ -2590,12 +2835,18 @@ async def _get_enriched_active_positions_for_audit() -> list[dict[str, Any]]:
             sym = str(p["symbol"]).upper()
             lv = levels.get(sym, {})
             loc_rs = local_open_by_sym.get(sym, {})
-            sl = lv.get("stop_loss_price") if lv.get("stop_loss_price") is not None else loc_rs.get("stop_loss_price")
-            tp = lv.get("take_profit_price") if lv.get("take_profit_price") is not None else loc_rs.get("take_profit_price")
+            broker_sl = lv.get("stop_loss_price")
+            broker_tp = lv.get("take_profit_price")
+            fallback_sl = loc_rs.get("stop_loss_price")
+            fallback_tp = loc_rs.get("take_profit_price")
+            sl = broker_sl if broker_sl is not None else fallback_sl
+            tp = broker_tp if broker_tp is not None else fallback_tp
             enriched.append({
                 **p,
                 "stop_loss_price": float(sl) if sl is not None else None,
                 "take_profit_price": float(tp) if tp is not None else None,
+                "has_live_broker_sl": broker_sl is not None,
+                "fallback_stop_loss_price": float(fallback_sl) if fallback_sl is not None else None,
                 "tp1_price": lv.get("tp1_price"),
                 "tp1_qty": lv.get("tp1_qty"),
                 "tp2_price": lv.get("tp2_price"),
@@ -2614,7 +2865,7 @@ def get_audit_agent_status():
     return {
         "agent": "quant-independent-auditor-active",
         "current_session": audit_agent.current_session,
-        "total_recorded_trades": len(audit_agent.trades_cache),
+        "total_recorded_trades": len(audit_agent.get_trades_snapshot()),
         "total_audit_reports": len(audit_agent.audit_reports),
         "latest_audit_report": audit_agent.audit_reports[0] if audit_agent.audit_reports else None,
         "active_strategy_params": audit_agent.strategy_params,
@@ -2677,9 +2928,7 @@ async def _apply_guardian_actions(
         prev_tp = diag["current_levels"]["take_profit_price"]
         try:
             if action_type == "CLOSE_IMMEDIATELY":
-                for tr in audit_agent.trades_cache:
-                    if str(tr.get("ticker", "")).upper() == sym and tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING":
-                        tr.setdefault("lifecycle", {})["pending_exit_reason"] = diag["regime_code"]
+                await asyncio.to_thread(audit_agent.set_pending_exit_reason, sym, diag["regime_code"])
                 alp_res = await close_alpaca_position_immediately(sym)
             else:
                 alp_res = await adjust_position_levels(
@@ -2756,7 +3005,11 @@ async def get_live_audit_intelligence():
 
     auto_executed_records = []
     if audit_agent.auto_adapt_positions:
-        auto_executed_records = await _apply_guardian_actions(positions_audit, trigger_source="AUTO_SUBAGENT_12")
+        # Evitar carreras OCO en un endpoint GET consultado cada 8s por la UI:
+        # cuando el Guardián 24/7 está activo, éste ejecuta bajo _GUARDIAN_LOCK; si no está corriendo, protegemos con _GUARDIAN_LOCK.
+        if not _GUARDIAN_BG_STATE["running"]:
+            async with _GUARDIAN_LOCK:
+                auto_executed_records = await _apply_guardian_actions(positions_audit, trigger_source="AUTO_SUBAGENT_12")
     else:
         for diag in positions_audit.get("positions_diagnostics", []):
             if diag.get("action_required"):
@@ -2787,60 +3040,61 @@ async def apply_dynamic_position_adjustment(
     sobre las órdenes OCO vivas en Alpaca y guarda en disco el registro completo de auditoría con su motivo.
     """
     symbol = ticker.strip().upper()
-    enriched_positions = await _get_enriched_active_positions_for_audit()
-    positions_audit = await asyncio.to_thread(
-        audit_agent.evaluate_active_positions_and_regime,
-        enriched_positions,
-        scanner_worker.market_watch,
-    )
+    async with _GUARDIAN_LOCK:
+        enriched_positions = await _get_enriched_active_positions_for_audit()
+        positions_audit = await asyncio.to_thread(
+            audit_agent.evaluate_active_positions_and_regime,
+            enriched_positions,
+            scanner_worker.market_watch,
+        )
 
-    target_diag = None
-    for d in positions_audit.get("positions_diagnostics", []):
-        if d["symbol"] == symbol:
-            target_diag = d
-            break
+        target_diag = None
+        for d in positions_audit.get("positions_diagnostics", []):
+            if d["symbol"] == symbol:
+                target_diag = d
+                break
 
-    if not target_diag:
-        raise HTTPException(status_code=404, detail=f"No se encontró posición activa en {symbol} para auditar/ajustar.")
+        if not target_diag:
+            raise HTTPException(status_code=404, detail=f"No se encontró posición activa en {symbol} para auditar/ajustar.")
 
-    prev_sl = target_diag["current_levels"]["stop_loss_price"]
-    prev_tp = target_diag["current_levels"]["take_profit_price"]
-    new_sl = (
-        payload.stop_loss_price
-        if (payload and payload.stop_loss_price is not None)
-        else target_diag["recommended_levels"]["stop_loss_price"]
-    )
-    new_tp = (
-        payload.take_profit_price
-        if (payload and payload.take_profit_price is not None)
-        else target_diag["recommended_levels"]["take_profit_price"]
-    )
-    scale_out_plan = target_diag["recommended_levels"].get("scale_out_plan")
-    mode_str = payload.trigger_mode if payload else "MANUAL_1CLICK_CONFIRMED"
+        prev_sl = target_diag["current_levels"]["stop_loss_price"]
+        prev_tp = target_diag["current_levels"]["take_profit_price"]
+        new_sl = (
+            payload.stop_loss_price
+            if (payload and payload.stop_loss_price is not None)
+            else target_diag["recommended_levels"]["stop_loss_price"]
+        )
+        new_tp = (
+            payload.take_profit_price
+            if (payload and payload.take_profit_price is not None)
+            else target_diag["recommended_levels"]["take_profit_price"]
+        )
+        scale_out_plan = target_diag["recommended_levels"].get("scale_out_plan")
+        mode_str = payload.trigger_mode if payload else "MANUAL_1CLICK_CONFIRMED"
 
-    alpaca_res = await adjust_position_levels(
-        symbol,
-        AdjustPositionLevelsPayload(
-            take_profit_price=new_tp,
-            stop_loss_price=new_sl,
-            scale_out_plan=scale_out_plan,
-        ),
-    )
+        alpaca_res = await adjust_position_levels(
+            symbol,
+            AdjustPositionLevelsPayload(
+                take_profit_price=new_tp,
+                stop_loss_price=new_sl,
+                scale_out_plan=scale_out_plan,
+            ),
+        )
 
-    audit_entry = await asyncio.to_thread(
-        audit_agent.record_dynamic_adjustment,
-        symbol,
-        mode_str,
-        target_diag["regime_code"],
-        prev_sl,
-        new_sl,
-        prev_tp,
-        new_tp,
-        target_diag["headline"],
-        target_diag["proposal_explanation"]["why_proposed"],
-        target_diag["proposal_explanation"]["quantitative_evidence"],
-        alpaca_res,
-    )
+        audit_entry = await asyncio.to_thread(
+            audit_agent.record_dynamic_adjustment,
+            symbol,
+            mode_str,
+            target_diag["regime_code"],
+            prev_sl,
+            new_sl,
+            prev_tp,
+            new_tp,
+            target_diag["headline"],
+            target_diag["proposal_explanation"]["why_proposed"],
+            target_diag["proposal_explanation"]["quantitative_evidence"],
+            alpaca_res,
+        )
 
     return {
         "status": "DYNAMIC_ADJUSTMENT_APPLIED",
@@ -2879,9 +3133,10 @@ async def get_audited_trades(reconcile_live: bool = Query(default=True)):
                 )
         except Exception:
             pass
+    trades_snap = audit_agent.get_trades_snapshot()
     return {
-        "count": len(audit_agent.trades_cache),
-        "trades": audit_agent.trades_cache[:100],
+        "count": len(trades_snap),
+        "trades": trades_snap[:100],
     }
 
 
@@ -3218,19 +3473,8 @@ class AdjustPositionLevelsPayload(BaseModel):
 
 
 def _sync_local_open_trade_levels(symbol: str, new_sl: Optional[float], new_tp: Optional[float]) -> None:
-    """Sincroniza en el ledger local los niveles reales de SL/TP tras actualizarse en Alpaca."""
-    modified = False
-    for tr in audit_agent.trades_cache:
-        if str(tr.get("ticker", "")).upper() == symbol and tr.get("lifecycle", {}).get("state") == "OPEN_OR_PENDING":
-            rs = tr.setdefault("risk_and_sizing", {})
-            if new_sl is not None:
-                rs["stop_loss_price"] = round(float(new_sl), 2)
-                modified = True
-            if new_tp is not None:
-                rs["take_profit_price"] = round(float(new_tp), 2)
-                modified = True
-    if modified:
-        audit_agent._rewrite_trades_ledger()
+    """Sincroniza de forma thread-safe y atómica en el ledger local los niveles reales de SL/TP tras actualizarse en Alpaca."""
+    audit_agent.update_open_trade_levels(symbol, new_sl, new_tp)
 
 
 @app.post("/alpaca/positions/{ticker}/adjust-levels")
@@ -3459,9 +3703,9 @@ async def get_market_candles(
 
 def compute_performance_metrics() -> dict[str, Any]:
     """Win rate, profit factor, R:R medio y curva de equidad a partir de operaciones cerradas reales."""
-    audit_agent.trades_cache = audit_agent._load_trades_ledger()
+    trades_snap = audit_agent.get_trades_snapshot()
     closed = [
-        t for t in audit_agent.trades_cache
+        t for t in trades_snap
         if t.get("lifecycle", {}).get("realized_pnl_usd") is not None
     ]
     closed.sort(key=lambda t: t.get("closed_at") or t.get("opened_at") or "")
@@ -3492,9 +3736,9 @@ def compute_performance_metrics() -> dict[str, Any]:
 
 def closed_trades_view() -> list[dict[str, Any]]:
     """Historial de operaciones cerradas listo para la tabla de la GUI."""
-    audit_agent.trades_cache = audit_agent._load_trades_ledger()
+    trades_snap = audit_agent.get_trades_snapshot()
     rows = []
-    for t in audit_agent.trades_cache:
+    for t in trades_snap:
         lc = t.get("lifecycle", {})
         if lc.get("realized_pnl_usd") is None:
             continue
@@ -3568,7 +3812,7 @@ async def build_live_summary() -> dict[str, Any]:
         banked_pnl = 0.0
         banked_shares = 0
         banked_exit = None
-        for tr in audit_agent.trades_cache:
+        for tr in audit_agent.get_trades_snapshot():
             if str(tr.get("ticker", "")).upper() == sym_up:
                 lc = tr.get("lifecycle", {})
                 if lc.get("state") == "CLOSED" and float(lc.get("realized_pnl_usd") or 0.0) > 0:
@@ -3800,7 +4044,7 @@ async def copilot_query(payload: CopilotQueryRequest):
     """
     if _MACRO_REGIME_STATE["last_fetched_at"] == 0.0:
         try:
-            evaluate_macro_regime_sync()
+            await asyncio.to_thread(evaluate_macro_regime_sync)
         except Exception:
             pass
 
@@ -3816,18 +4060,15 @@ async def copilot_query(payload: CopilotQueryRequest):
     }
 
     query_text = payload.query.strip()
-    is_prepare_action = (
-        payload.quick_action == "prepare_tomorrow"
-        or any(k in query_text.lower() for k in ["prepar", "mañana", "apertura", "alistar"])
-    )
-    if is_prepare_action:
-        # Puesta a punto real del sistema para la apertura
+    if payload.quick_action == "prepare_tomorrow":
+        # Puesta a punto explícita para la apertura (solo mediante acción dedicada, nunca por texto libre)
         scanner_worker.active_opportunities.clear()
-        _MACRO_REGIME_STATE["last_lockdown_triggered_at"] = 0.0
-        _MACRO_REGIME_STATE["last_regime"]["vetoed_opportunities_count"] = 0
-        _MACRO_REGIME_STATE["last_regime"]["vetoed_tickers"] = []
-        if payload.quick_action == "prepare_tomorrow":
-            query_text = "Prepara la aplicación para el mercado de mañana: revisa parámetros, limpia sesiones previas y deja todo listo para la apertura."
+        sess_now = await asyncio.to_thread(_get_ny_market_session_state, 0)
+        if not (sess_now["market_open"] and _MACRO_REGIME_STATE["last_regime"].get("veto_active")):
+            _MACRO_REGIME_STATE["last_lockdown_triggered_at"] = 0.0
+            _MACRO_REGIME_STATE["last_regime"]["vetoed_opportunities_count"] = 0
+            _MACRO_REGIME_STATE["last_regime"]["vetoed_tickers"] = []
+        query_text = "Prepara la aplicación para el mercado de mañana: revisa parámetros, limpia sesiones previas y deja todo listo para la apertura."
     elif payload.quick_action == "overview":
         query_text = "Dame un resumen ejecutivo completo de la sesión de hoy: estado del mercado, cartera, oportunidades y si hay riesgo."
     elif payload.quick_action == "market":

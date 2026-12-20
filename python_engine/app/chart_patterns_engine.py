@@ -238,18 +238,27 @@ def detect_inverse_head_and_shoulders(
                 p2_idx = head_idx + p2_rel
                 p2_px = float(highs[p2_idx])
 
-                if p2_idx <= p1_idx:
+                if p2_idx <= p1_idx or (p2_idx - p1_idx) < 4:
+                    continue
+                # Ambos picos de la neckline deben superar claramente a sus hombros adyacentes
+                if p1_px < ls_px * 1.015 or p2_px < rs_px * 1.015:
                     continue
                 neck_slope_pct = abs(p2_px - p1_px) / max(0.01, p1_px)
                 if neck_slope_pct > max_neck_slope:
                     continue
 
                 slope_per_bar = (p2_px - p1_px) / float(p2_idx - p1_idx)
+                # Acotar pendiente por barra (máx 0.4%/sesión) para evitar que la extrapolación hunda la neckline bajo los hombros
+                if abs(slope_per_bar) / max(0.01, p1_px) > 0.004:
+                    continue
 
                 def _neck_at(bar_i: int, _p1_idx=p1_idx, _p1_px=p1_px, _s=slope_per_bar) -> float:
                     return _p1_px + _s * (bar_i - _p1_idx)
 
                 neck_head = _neck_at(head_idx)
+                neck_now = _neck_at(len(sub) - 1)
+                if neck_now < min(ls_px, rs_px):
+                    continue
                 height = neck_head - head_px
                 if height <= 0 or (height / max(0.01, head_px)) < min_rebound:
                     continue
@@ -260,7 +269,6 @@ def detect_inverse_head_and_shoulders(
                 if status == "NONE":
                     continue
 
-                neck_now = _neck_at(len(sub) - 1)
                 target_px = round(neck_now + height, 2)
                 invalidation_px = round(rs_px * 0.99, 2)
 
@@ -830,14 +838,20 @@ def detect_head_and_shoulders_top(
                 v2_idx = head_idx + v2_rel
                 v2_px = float(lows[v2_idx])
 
-                if v2_idx <= v1_idx:
+                if v2_idx <= v1_idx or (v2_idx - v1_idx) < 4:
+                    continue
+                if v1_px > ls_px * 0.985 or v2_px > rs_px * 0.985:
                     continue
                 neck_slope_pct = abs(v2_px - v1_px) / max(0.01, v1_px)
                 if neck_slope_pct > max_neck_slope:
                     continue
 
                 slope_per_bar = (v2_px - v1_px) / float(v2_idx - v1_idx)
+                if abs(slope_per_bar) / max(0.01, v1_px) > 0.004:
+                    continue
                 neck_now = v1_px + slope_per_bar * ((len(sub) - 1) - v1_idx)
+                if neck_now > max(ls_px, rs_px):
+                    continue
                 neck_head = v1_px + slope_per_bar * (head_idx - v1_idx)
                 height = head_px - neck_head
                 if height <= 0:

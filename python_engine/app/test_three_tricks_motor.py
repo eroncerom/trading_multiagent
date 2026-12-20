@@ -765,6 +765,391 @@ class TestThreeTricksMotor(unittest.TestCase):
             self.assertEqual(res_close["status"], "LIVE_POSITION_CLOSING")
             self.assertEqual([a[0] for a in actions_log], ["cancel", "close_position"])
 
+    def test_12_reconcile_prevents_stale_sell_closing_new_trade_and_atomic_concurrency(self):
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        import audit_agent as aa_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_ledger = Path(tmpdir) / "trades_ledger.jsonl"
+            with patch.object(aa_mod, "TRADES_LEDGER_FILE", tmp_ledger), patch.object(
+                aa_mod, "SESSIONS_FILE", Path(tmpdir) / "sessions.json"
+            ), patch.object(
+                aa_mod, "REPORTS_FILE", Path(tmpdir) / "reports.json"
+            ), patch.object(
+                aa_mod, "POSITION_EXCURSIONS_FILE", Path(tmpdir) / "excursions.json"
+            ), patch.object(
+                aa_mod, "DYNAMIC_ADJUSTMENTS_LOG_FILE", Path(tmpdir) / "adj.json"
+            ):
+                ag = aa_mod.IndependentAuditAgent()
+                ag.trades_cache = [
+                    {
+                        "trade_id": "trd-new-today",
+                        "session_id": "sess-2",
+                        "alpaca_order_id": "buy-today-2",
+                        "opened_at": "2026-12-19T16:00:00+00:00",
+                        "closed_at": None,
+                        "ticker": "NVDA",
+                        "technical_context_at_entry": {"entry_reference_price": 140.0},
+                        "risk_and_sizing": {"shares": 3, "risk_per_share": 4.0},
+                        "lifecycle": {
+                            "state": "OPEN_OR_PENDING",
+                            "filled_avg_price": 140.0,
+                            "exit_price": None,
+                            "exit_reason": None,
+                            "exit_order_id": None,
+                            "realized_pnl_usd": None,
+                            "realized_pnl_pct": None,
+                            "r_multiple_achieved": None,
+                            "exit_notified": False,
+                        },
+                    },
+                    {
+                        "trade_id": "trd-old-yesterday",
+                        "session_id": "sess-1",
+                        "alpaca_order_id": "buy-yesterday-1",
+                        "opened_at": "2026-12-18T15:00:00+00:00",
+                        "closed_at": "2026-12-18T18:30:00+00:00",
+                        "ticker": "NVDA",
+                        "technical_context_at_entry": {"entry_reference_price": 135.0},
+                        "risk_and_sizing": {"shares": 5, "risk_per_share": 4.0},
+                        "lifecycle": {
+                            "state": "CLOSED",
+                            "filled_avg_price": 135.0,
+                            "exit_price": 142.0,
+                            "exit_reason": "TAKE_PROFIT_LIMIT_FILLED",
+                            "exit_order_id": "sell-yesterday-1",
+                            "realized_pnl_usd": 35.0,
+                            "realized_pnl_pct": 5.19,
+                            "r_multiple_achieved": 1.75,
+                            "exit_notified": True,
+                        },
+                    },
+                ]
+                # Orden de venta de AYER presente en las últimas 100 órdenes de Alpaca
+                alpaca_orders = [
+                    {
+                        "id": "sell-yesterday-1",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "status": "filled",
+                        "filled_qty": 5.0,
+                        "filled_avg_price": 142.0,
+                        "created_at": "2026-12-18T18:30:00+00:00",
+                        "filled_at": "2026-12-18T18:30:00+00:00",
+                        "legs": [],
+                    },
+                    {
+                        "id": "sell-yesterday-unlinked",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "status": "filled",
+                        "filled_qty": 4.0,
+                        "filled_avg_price": 141.0,
+                        "created_at": "2026-12-18T19:00:00+00:00",
+                        "filled_at": "2026-12-18T19:00:00+00:00",
+                        "legs": [],
+                    },
+                ]
+                ag.reconcile_with_alpaca_orders(alpaca_orders)
+                new_trade = next(t for t in ag.get_trades_snapshot() if t["trade_id"] == "trd-new-today")
+                self.assertEqual(
+                    new_trade["lifecycle"]["state"],
+                    "OPEN_OR_PENDING",
+                    "Una venta de ayer jamás debe cerrar falsamente una compra abierta hoy en el mismo ticker",
+                )
+
+                # Prueba de concurrencia: escrituras atómicas + lecturas simultáneas sin JSONDecodeError
+                errors: list[Exception] = []
+
+                def _writer(i: int):
+                    try:
+                        ag.record_trade_execution(
+                            {"ticker": f"T{i}", "entry_price": 100.0, "order_sizing": {"shares_to_buy": 1, "stop_loss_price": 95.0, "take_profit_price": 110.0}},
+                            {"order_id": f"ord-{i}", "status": "LIVE_PAPER_BRACKET_SENT", "broker_order_structure": {}},
+                            "FULL_AUTO",
+                            "marketable_limit",
+                            5000.0,
+                        )
+                        ag.update_open_trade_levels(f"T{i}", 96.0, 111.0)
+                    except Exception as e:
+                        errors.append(e)
+
+                def _reader():
+                    try:
+                        for _ in range(15):
+                            snap = ag.get_trades_snapshot()
+                            if tmp_ledger.exists():
+                                for line in tmp_ledger.read_text(encoding="utf-8").splitlines():
+                                    if line.strip():
+                                        json.loads(line)
+                            self.assertIsInstance(snap, list)
+                    except Exception as e:
+                        errors.append(e)
+
+                threads = [threading.Thread(target=_writer, args=(i,)) for i in range(12)] + [
+                    threading.Thread(target=_reader) for _ in range(4)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+
+                self.assertEqual(errors, [], f"Errores de concurrencia en ledger atómico: {errors}")
+                self.assertEqual(len(ag.get_trades_snapshot()), 14)
+
+    def test_13_orphan_position_without_broker_sl_triggers_immediate_rearm(self):
+        midday_utc = datetime(2026, 4, 9, 17, 0, tzinfo=timezone.utc)  # 13:00 ET
+        # Posición en fase inicial (+0.15R < 50% TP) pero SIN orden SL activa en Alpaca -> debe rearmar al instante
+        rearm_res = evaluate_position_guardian(
+            symbol="MSFT",
+            qty=4,
+            entry_price=150.00,
+            current_price=150.75,
+            current_sl=None,
+            current_tp=160.00,
+            peak_price=150.75,
+            initial_risk_per_share=5.00,
+            unrealized_pl=3.00,
+            clv_daily=0.60,
+            intraday_sig={},
+            params=self.params,
+            now_utc=midday_utc,
+            has_live_broker_sl=False,
+            fallback_sl=145.00,
+        )
+        self.assertEqual(rearm_res["action_type"], "ADJUST_SL")
+        self.assertEqual(rearm_res["regime_code"], "ORPHAN_POSITION_REARM_OCO")
+        self.assertEqual(rearm_res["recommended_sl"], 145.00)
+
+        # Si además el precio ya perforó el SL de respaldo -> cierre de emergencia inmediato
+        breach_res = evaluate_position_guardian(
+            symbol="MSFT",
+            qty=4,
+            entry_price=150.00,
+            current_price=144.80,
+            current_sl=None,
+            current_tp=160.00,
+            peak_price=150.20,
+            initial_risk_per_share=5.00,
+            unrealized_pl=-20.80,
+            clv_daily=0.20,
+            intraday_sig={},
+            params=self.params,
+            now_utc=midday_utc,
+            has_live_broker_sl=False,
+            fallback_sl=145.00,
+        )
+        self.assertEqual(breach_res["action_type"], "CLOSE_IMMEDIATELY")
+        self.assertEqual(breach_res["regime_code"], "ORPHAN_SL_BREACH_CLOSE")
+
+    def test_14_signal_bus_bounded_and_preserves_pattern_locked_levels(self):
+        import asyncio
+        import tempfile
+        from unittest.mock import patch
+        import trigger_agent as ta_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_inbox = Path(tmpdir) / "signals_inbox.json"
+            with patch.object(ta_mod, "SIGNALS_INBOX_FILE", tmp_inbox):
+                bus = ZeroLossSignalBus(ttl_seconds=60)
+                self.assertFalse(hasattr(bus, "_queue"), "ZeroLossSignalBus no debe mantener PriorityQueue sin consumidor")
+                for i in range(25):
+                    asyncio.run(bus.emit_signal({"ticker": "NVDA", "quant_score": 80 + (i % 5)}))
+                self.assertEqual(bus.queue_size, 1, "Re-emitir el mismo ticker 25 veces no debe acumular duplicados en RAM")
+
+                # Preservar niveles estructurales bloqueados por figura chartista en enrich_opportunity
+                trig = TriggerExecutionAgent(bus)
+                opp = {
+                    "ticker": "AAPL",
+                    "entry_price": 100.00,
+                    "atr_14": 4.00,  # 1.5x ATR habría fijado SL=94.00 y TP=112.00
+                    "stop_loss_price": 96.50,
+                    "take_profit_price": 109.50,
+                    "pattern_locked_levels": True,
+                }
+                enriched = trig.enrich_opportunity(opp, portfolio_value=5000.0, strategy_params=self.params)
+                self.assertEqual(enriched["stop_loss_price"], 96.50)
+                self.assertEqual(enriched["take_profit_price"], 109.50)
+                self.assertTrue(enriched["sizing_viable"])
+
+    def test_15_full_auto_market_hours_slot_cap_cash_cap_and_copilot_safety(self):
+        import asyncio
+        import importlib
+        import sys
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        stub_mods: dict[str, Any] = {}
+        if "fastapi" not in sys.modules:
+            try:
+                import fastapi  # noqa: F401
+            except ImportError:
+                fake_fa = types.ModuleType("fastapi")
+
+                class _FakeFastAPI:
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    def add_middleware(self, *a, **kw):
+                        pass
+
+                    def _dec(self, *a, **kw):
+                        return lambda fn: fn
+
+                    get = post = put = delete = websocket = _dec
+
+                class _FakeHTTPException(Exception):
+                    def __init__(self, status_code=400, detail=""):
+                        super().__init__(detail)
+                        self.status_code = status_code
+                        self.detail = detail
+
+                fake_fa.FastAPI = _FakeFastAPI
+                fake_fa.HTTPException = _FakeHTTPException
+                fake_fa.Query = lambda default=None, **kw: default
+                fake_fa.WebSocket = object
+                fake_fa.WebSocketDisconnect = Exception
+
+                fake_cors = types.ModuleType("fastapi.middleware.cors")
+                fake_cors.CORSMiddleware = object
+                fake_mw = types.ModuleType("fastapi.middleware")
+                fake_resp = types.ModuleType("fastapi.responses")
+                fake_resp.JSONResponse = lambda **kw: kw
+                stub_mods.update({
+                    "fastapi": fake_fa,
+                    "fastapi.middleware": fake_mw,
+                    "fastapi.middleware.cors": fake_cors,
+                    "fastapi.responses": fake_resp,
+                })
+
+        if "ta" not in sys.modules:
+            try:
+                import ta  # noqa: F401
+            except ImportError:
+                stub_mods["ta"] = types.ModuleType("ta")
+                m_mom = types.ModuleType("ta.momentum")
+                m_mom.RSIIndicator = m_mom.StochasticOscillator = object
+                m_tr = types.ModuleType("ta.trend")
+                m_tr.ADXIndicator = m_tr.EMAIndicator = m_tr.SMAIndicator = object
+                m_vol = types.ModuleType("ta.volatility")
+                m_vol.AverageTrueRange = object
+                stub_mods.update({"ta.momentum": m_mom, "ta.trend": m_tr, "ta.volatility": m_vol})
+
+        with patch.dict(sys.modules, stub_mods):
+            main_mod = importlib.import_module("main")
+
+            # 1. Reloj de sesión regular NY
+            sat_utc = datetime(2026, 12, 19, 23, 14, tzinfo=timezone.utc)
+            st_sat = main_mod._get_ny_market_session_state(15, now_utc=sat_utc, use_alpaca_clock=False)
+            self.assertFalse(st_sat["market_open"])
+            self.assertFalse(st_sat["can_auto_trade"])
+
+            mon_open_cd = datetime(2026, 12, 21, 14, 35, tzinfo=timezone.utc)  # 09:35 ET
+            st_cd = main_mod._get_ny_market_session_state(15, now_utc=mon_open_cd, use_alpaca_clock=False)
+            self.assertTrue(st_cd["market_open"])
+            self.assertTrue(st_cd["in_opening_cooldown"])
+            self.assertFalse(st_cd["can_auto_trade"])
+
+            mon_midday = datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)  # 11:00 ET
+            st_ok = main_mod._get_ny_market_session_state(15, now_utc=mon_midday, use_alpaca_clock=False)
+            self.assertTrue(st_ok["market_open"])
+            self.assertTrue(st_ok["can_auto_trade"])
+
+            # 2. FULL_AUTO: bloquea fuera de horario y respeta cupo real (posiciones + compras OPEN) y efectivo en el mismo ciclo
+            fake_opps = [
+                {
+                    "ticker": f"TK{i}",
+                    "entry_price": 100.0,
+                    "stop_loss_price": 95.0,
+                    "take_profit_price": 110.0,
+                    "atr_14": 3.0,
+                    "quant_score": 88,
+                    "detected_at": "2026-12-21T16:00:00+00:00",
+                    "technical_analysis": {"status": "DONE", "verdict": "APPROVE", "confidence": 85, "trend_ok": True},
+                }
+                for i in range(10)
+            ]
+
+            worker = main_mod.AutonomousScannerWorker()
+            worker.execution_mode = "FULL_AUTO"
+            worker.portfolio_value = 5000.0
+            worker.auto_sync_alpaca_equity = False
+
+            submitted_tickers: list[str] = []
+
+            def _fake_submit(req):
+                submitted_tickers.append(req.ticker)
+                return {
+                    "status": "LIVE_PAPER_BRACKET_SENT",
+                    "order_id": f"oid-{req.ticker}",
+                    "broker_order_structure": {"symbol": req.ticker, "qty": req.shares},
+                }
+
+            # Caso A: Sábado mercado cerrado -> 0 órdenes
+            with patch.object(main_mod, "run_market_scan_sync", return_value=([dict(o) for o in fake_opps], [])), \
+                 patch.object(main_mod, "_get_ny_market_session_state", return_value=st_sat), \
+                 patch.object(main_mod, "get_alpaca_positions", new=AsyncMock(return_value={"positions": []})), \
+                 patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value={"orders": []})), \
+                 patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": False, "buying_power": 5000.0}), \
+                 patch.object(main_mod, "_run_auto_position_guardian_cycle", new=AsyncMock(return_value=[])), \
+                 patch.object(main_mod, "submit_bracket_order_sync", side_effect=_fake_submit), \
+                 patch.object(main_mod.zero_loss_signal_bus, "emit_signal", new=AsyncMock(return_value=True)), \
+                 patch.object(main_mod.audit_agent, "record_trade_execution", return_value={}), \
+                 patch.object(worker, "_has_open_exposure_in_ticker", return_value=False):
+                asyncio.run(worker.execute_single_pass())
+            self.assertEqual(submitted_tickers, [], "FULL_AUTO jamás debe disparar compras con el mercado cerrado")
+
+            # Caso B: Mercado abierto, 2 posiciones llenadas + 2 compras OPEN pendientes (4/6 ocupadas), $3200 ya comprometidos
+            worker.active_opportunities.clear()
+            submitted_tickers.clear()
+            open_positions_mock = {
+                "positions": [
+                    {"symbol": "EXIST1", "market_value": 1100.0},
+                    {"symbol": "EXIST2", "market_value": 1100.0},
+                ]
+            }
+            open_orders_mock = {
+                "orders": [
+                    {"id": "p1", "symbol": "PEND1", "side": "buy", "status": "accepted", "qty": 5, "filled_qty": 0, "limit_price": 100.0},
+                    {"id": "p2", "symbol": "PEND2", "side": "buy", "status": "new", "qty": 5, "filled_qty": 0, "limit_price": 100.0},
+                ]
+            }
+            with patch.object(main_mod, "run_market_scan_sync", return_value=([dict(o) for o in fake_opps], [])), \
+                 patch.object(main_mod, "_get_ny_market_session_state", return_value=st_ok), \
+                 patch.object(main_mod, "get_alpaca_positions", new=AsyncMock(return_value=open_positions_mock)), \
+                 patch.object(main_mod, "get_alpaca_orders", new=AsyncMock(return_value=open_orders_mock)), \
+                 patch.object(main_mod, "fetch_alpaca_account_sync", return_value={"connected": True, "buying_power": 100000.0}), \
+                 patch.object(main_mod, "_run_auto_position_guardian_cycle", new=AsyncMock(return_value=[])), \
+                 patch.object(main_mod, "submit_bracket_order_sync", side_effect=_fake_submit), \
+                 patch.object(main_mod.zero_loss_signal_bus, "emit_signal", new=AsyncMock(return_value=True)), \
+                 patch.object(main_mod.zero_loss_signal_bus, "mark_executed", return_value=True), \
+                 patch.object(main_mod.audit_agent, "record_trade_execution", return_value={}), \
+                 patch.object(worker, "request_advice", new=AsyncMock(return_value={"status": "DONE", "verdict": "APPROVE", "hard_catalyst_risk": False})), \
+                 patch.object(worker, "_has_open_exposure_in_ticker", return_value=False):
+                asyncio.run(worker.execute_single_pass())
+            self.assertEqual(
+                len(submitted_tickers),
+                2,
+                f"Con 4/6 plazas ocupadas (2 posiciones + 2 compras OPEN), solo deben entrar 2 órdenes más, no {len(submitted_tickers)}",
+            )
+
+            # 3. Copilot: preguntas con 'mañana'/'apertura' NO borran oportunidades ni el cooldown macro
+            main_mod.scanner_worker.active_opportunities["NVDA"] = {"ticker": "NVDA"}
+            main_mod._MACRO_REGIME_STATE["last_lockdown_triggered_at"] = 12345.0
+            with patch.object(main_mod, "build_live_summary", new=AsyncMock(return_value={})), \
+                 patch.object(main_mod.copilot_agent, "ask_copilot", new=AsyncMock(return_value={"status": "DONE", "reply": "ok"})):
+                asyncio.run(
+                    main_mod.copilot_query(
+                        main_mod.CopilotQueryRequest(query="¿Qué pasó esta mañana en la apertura?")
+                    )
+                )
+            self.assertIn("NVDA", main_mod.scanner_worker.active_opportunities)
+            self.assertEqual(main_mod._MACRO_REGIME_STATE["last_lockdown_triggered_at"], 12345.0)
+            main_mod.scanner_worker.active_opportunities.pop("NVDA", None)
+            main_mod._MACRO_REGIME_STATE["last_lockdown_triggered_at"] = 0.0
+
 
 if __name__ == "__main__":
     unittest.main()
