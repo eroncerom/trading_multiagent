@@ -1,5 +1,5 @@
 {
-  "version": 87,
+  "version": 94,
   "engine_mode": "SWING_PULLBACK_H4",
   "stoch_k_window": 14,
   "stoch_d_smooth": 3,
@@ -36,11 +36,14 @@
   "use_adaptive_allocation_cap": false,
   "max_position_allocation_pct": 0.25,
   "max_concurrent_positions": 6,
+  "max_positions_per_cluster": 3,
+  "earnings_blackout_hours": 48,
   "virtual_portfolio_base": 5000.0,
   "commission_per_order": 1.0,
   "max_comm_ratio": 0.25,
   "min_net_profit_usd": 4.0,
   "swing_rsi2_min_net_profit_usd": 4.0,
+  "swing_rsi2_min_r": 0.8,
   "max_session_drawdown_pct": 0.04,
   "enable_breakeven_protection": true,
   "tp_progress_stage1_be_pct": 0.5,
@@ -90,6 +93,8 @@
   "macro_intraday_vwap_filter": false,
   "macro_market_breadth_min_advancing_pct": 0.2,
   "macro_cooldown_minutes_after_reversal": 15,
+  "auto_adapt_positions": true,
+  "closed_trades_epoch_start": "2026-12-21T00:00:00+00:00",
   "clusters": {
     "TECH_GROWTH_A": [
       "NVDA",
@@ -374,7 +379,6 @@
       "TEM"
     ]
   },
-  "last_updated_at": "2026-12-16T08:02:56.755750+00:00",
-  "last_updated_by": "SUBAGENT_11_CONFIG",
-  "auto_adapt_positions": true
+  "last_updated_at": "2026-12-23T07:30:00+00:00",
+  "last_updated_by": "GUARDIAN_RSI2_MIN_R_AND_EPOCH_FILTER"
 }

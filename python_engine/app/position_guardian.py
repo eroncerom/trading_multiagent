@@ -145,6 +145,7 @@ def evaluate_position_guardian(
 
     rsi2_exit_thresh = float(params.get("rsi2_exit_overbought", 75.0))
     swing_min_net_usd = float(params.get("swing_rsi2_min_net_profit_usd", 4.0))
+    swing_rsi2_min_r = float(params.get("swing_rsi2_min_r", 0.80))
     max_hold_days = float(params.get("max_hold_days", 12))
     eod_window_mins = int(params.get("eod_close_window_minutes", 30))
 
@@ -178,7 +179,11 @@ def evaluate_position_guardian(
             and rsi2_daily >= 85.0
             and bool(intraday_sig.get("below_vwap") or intraday_sig.get("below_ema9"))
         )
-        if (rsi2_eod_hit or rsi2_intraday_exhaustion) and net_unrealized > swing_min_net_usd:
+        if (
+            (rsi2_eod_hit or rsi2_intraday_exhaustion)
+            and net_unrealized > swing_min_net_usd
+            and curr_r >= swing_rsi2_min_r
+        ):
             return {
                 "action_type": "CLOSE_IMMEDIATELY",
                 "action_required": True,
@@ -189,12 +194,12 @@ def evaluate_position_guardian(
                 "headline": f"Salida Swing RSI(2)={rsi2_daily:.1f} en {symbol} (Neto est. ${net_unrealized:+.2f})",
                 "why_proposed": (
                     f"{symbol} alcanzó sobrecompra diaria RSI(2)={rsi2_daily:.1f} con beneficio neto estimado "
-                    f"de ${net_unrealized:+.2f}. Se embolsa el rebote antes de corrección."
+                    f"de ${net_unrealized:+.2f} ({curr_r:+.2f}R >= {swing_rsi2_min_r:.2f}R). Se embolsa el rebote antes de corrección."
                 ),
                 "action_summary": f"Cerrar {symbol} a mercado cancelando OCO para asegurar ganancia Swing.",
                 "quantitative_evidence": [
                     f"Hora NY: {dt_ny.strftime('%H:%M')} ET · RSI(2)_1D: {rsi2_daily:.1f}",
-                    f"PnL bruto: ${unrealized_pl:+.2f} · PnL neto est.: ${net_unrealized:+.2f} ({curr_r:+.2f}R)",
+                    f"PnL bruto: ${unrealized_pl:+.2f} · PnL neto est.: ${net_unrealized:+.2f} ({curr_r:+.2f}R >= {swing_rsi2_min_r:.2f}R)",
                 ],
             }
 
@@ -231,7 +236,7 @@ def evaluate_position_guardian(
     rsi2_lock_hit = (
         protection_enabled
         and rsi2_daily is not None
-        and rsi2_daily >= 80.0
+        and rsi2_daily >= rsi2_exit_thresh
         and net_unrealized > swing_min_net_usd
     )
 
@@ -256,7 +261,7 @@ def evaluate_position_guardian(
             f"{symbol} alcanzó el {tp_progress_pct:.1f}% del recorrido hacia el Take Profit (Pico ${best_price:.2f}, +${mfe_usd:.2f}). "
             f"Se ciñe el Stop Loss a ${target_sl:.2f} asegurando el {stage3_lock_pct*100:.0f}% de la ganancia para impedir comerse un rebote."
         )
-    elif stage2_hit or rsi2_lock_hit:
+    elif stage2_hit:
         target_sl = round(max(be_plus_sl, entry_price + (stage2_lock_pct * mfe_ps)), 2)
         regime_code = "TRAILING_PROFIT_LOCK_50"
         headline = f"Trailing 50% Activo ({tp_progress_pct:.0f}% del TP) en {symbol}: SL en ${target_sl:.2f}"
@@ -266,12 +271,41 @@ def evaluate_position_guardian(
         )
     elif stage1_hit:
         target_sl = be_plus_sl
+        if rsi2_lock_hit:
+            live_gain_ps = max(0.0, current_price - entry_price)
+            breathing_buf = max(0.05, round(0.30 * live_gain_ps, 2))
+            desired_rsi_sl = round(entry_price + (stage2_lock_pct * live_gain_ps), 2)
+            safe_rsi_sl = round(min(desired_rsi_sl, current_price - breathing_buf), 2)
+            if safe_rsi_sl > target_sl and safe_rsi_sl <= round(current_price - 0.04, 2):
+                target_sl = safe_rsi_sl
         regime_code = "BREAKEVEN_LOCK"
         headline = f"Candado Breakeven+ Activo ({tp_progress_pct:.0f}% del TP) en {symbol}: SL en ${target_sl:.2f}"
         why_proposed = (
             f"{symbol} superó el {stage1_tp_pct*100:.0f}% del recorrido hacia el Take Profit (Pico ${best_price:.2f}, +${mfe_usd:.2f}). "
             f"El Stop Loss sube a ${target_sl:.2f} (Entrada + comisiones + colchón neto): imposible pasar a pérdidas."
         )
+    elif rsi2_lock_hit:
+        live_gain_ps = max(0.0, current_price - entry_price)
+        breathing_buf = max(0.05, round(0.30 * live_gain_ps, 2))
+        desired_rsi_sl = max(be_plus_sl, round(entry_price + (stage2_lock_pct * live_gain_ps), 2))
+        capped_rsi_sl = round(max(true_be_sl, min(desired_rsi_sl, current_price - breathing_buf)), 2)
+        if capped_rsi_sl <= round(current_price - 0.04, 2):
+            target_sl = capped_rsi_sl
+        elif true_be_sl <= round(current_price - 0.04, 2):
+            target_sl = true_be_sl
+        else:
+            target_sl = None
+        if target_sl is not None:
+            regime_code = "RSI2_PROFIT_SHIELD"
+            headline = (
+                f"Escudo RSI(2)={rsi2_daily:.1f} Activo ({curr_r:+.2f}R < {swing_rsi2_min_r:.2f}R) "
+                f"en {symbol}: SL protegido en ${target_sl:.2f}"
+            )
+            why_proposed = (
+                f"{symbol} entró en sobrecompra RSI(2)={rsi2_daily:.1f} con ganancia temprana ({curr_r:+.2f}R, "
+                f"neto est. ${net_unrealized:+.2f}), por debajo del mínimo de salida directa ({swing_rsi2_min_r:.2f}R). "
+                f"En lugar de cerrar a mercado, se sube el Stop Loss a ${target_sl:.2f} para eliminar riesgo y dejar correr hacia el TP."
+            )
 
     if not has_live_broker_sl and target_sl is None:
         base_rearm_sl = (
@@ -319,7 +353,7 @@ def evaluate_position_guardian(
         if sl_needs_upgrade:
             # Red de seguridad anti-rebote: si el precio ya cayó por debajo del nuevo SL antes de actualizarse en Alpaca
             if current_price <= final_sl + 0.02:
-                if in_regular_session and (current_price >= true_be_sl or stage2_hit or stage3_hit):
+                if in_regular_session and (stage1_hit or stage2_hit or stage3_hit) and (current_price >= true_be_sl or stage2_hit or stage3_hit):
                     return {
                         "action_type": "CLOSE_IMMEDIATELY",
                         "action_required": True,

@@ -30,6 +30,7 @@ from audit_agent import (
     AUDIT_DIR,
     CLUSTER_SECTOR_BENCHMARKS,
     DEFAULT_CLUSTERS,
+    _parse_iso_utc,
     audit_agent,
     get_adaptive_allocation_pct,
 )
@@ -516,13 +517,41 @@ def analyze_single_ticker_df(
     expert_summary = eval_res["expert_summary"]
     block_reason = eval_res["block_reason"]
 
-    # Camino B: Figura chartista alcista CONFIRMADA con volumen (HCHi, Doble/Triple Suelo, Rango)
+    entry_px = float((intraday or {}).get("price") or daily["price"])
+    atr_15m = (intraday or {}).get("atr_15m")
+    pullback_low = daily.get("daily_pullback_low") or (intraday or {}).get("pullback_low")
+    raw_swing_high = daily.get("daily_swing_high_6m") or daily.get("daily_swing_high_20")
+    high_52w = daily.get("daily_high_52w") or raw_swing_high
+
+    sr_info = (tech_eval or {}).get("support_resistance") or {}
+    nearest_res_zone = sr_info.get("nearest_resistance")
+
+    # Camino B: Figura chartista alcista CONFIRMADA con volumen (estrictamente acotada: sin sobrecompra,
+    # sin persecución lejos de EMA20/neckline y jamás pegado bajo una resistencia superior o máximo anual)
     if not signal_triggered and tech_eval.get("verdict") == "APPROVE" and tech_eval.get("pattern_status") == "CONFIRMED" and best_pattern:
-        signal_triggered = True
-        setup_archetype = best_pattern["pattern"]
-        quant_score = max(quant_score, int(best_pattern.get("confidence", 80)))
-        expert_summary = f"Figura {best_pattern['label']} CONFIRMADA: {tech_eval['headline']}"
-        block_reason = None
+        pat_neck = float(best_pattern.get("neckline") or 0.0)
+        rsi2_now = float(daily.get("rsi_2") or 50.0)
+        stoch_now = float(daily.get("stoch_k") or 50.0)
+        ema20_now = float(daily.get("ema_20") or entry_px)
+        atr14_now = max(0.01, float(daily.get("atr_14") or (entry_px * 0.02)))
+        chasing_neckline = bool(pat_neck > 0 and entry_px > pat_neck * 1.035)
+        overextended_ema20 = bool((entry_px - ema20_now) > max(1.80 * atr14_now, ema20_now * 0.06))
+        short_term_overbought = bool(rsi2_now > 75.0 or stoch_now > 80.0)
+        under_wall = bool(sr_info.get("under_immediate_resistance", False))
+
+        if under_wall or chasing_neckline or overextended_ema20 or short_term_overbought:
+            signal_triggered = False
+            block_reason = (
+                f"[Filtro Anti-Techo Camino B] Ruptura descartada por compra tardía/sobrecomprada "
+                f"(Precio ${entry_px:.2f}, EMA20 ${ema20_now:.2f}, RSI2={rsi2_now:.1f}, Stoch={stoch_now:.1f}, "
+                f"BajoResistencia={under_wall})."
+            )
+        else:
+            signal_triggered = True
+            setup_archetype = best_pattern["pattern"]
+            quant_score = max(quant_score, int(best_pattern.get("confidence", 80)))
+            expert_summary = f"Figura {best_pattern['label']} CONFIRMADA: {tech_eval['headline']}"
+            block_reason = None
     elif signal_triggered and params.get("technical_gate_enabled", True) and tech_eval.get("verdict") != "APPROVE":
         # Regla defensiva: el Agente Técnico puede vetar o pasar a WATCHLIST una señal intradía
         signal_triggered = False
@@ -538,45 +567,23 @@ def analyze_single_ticker_df(
             "esperando estabilización del VWAP."
         )
 
-    entry_px = float((intraday or {}).get("price") or daily["price"])
-    atr_15m = (intraday or {}).get("atr_15m")
-    pullback_low = daily.get("daily_pullback_low") or (intraday or {}).get("pullback_low")
-    raw_swing_high = daily.get("daily_swing_high_6m") or daily.get("daily_swing_high_20")
-
-    # Selección inteligente de resistencia real para recorte de TP:
-    # 1. Si viene de ruptura chartista CONFIRMADA, no recortamos con el techo recién roto (usa proyección de figura o +2R).
-    # 2. Si existe una resistencia multi-toque (>= 2 rechazos) NO superada en las últimas 25 sesiones, respetarla como techo.
-    # 3. En tendencia alcista HH/HL (UPTREND) sin pared multi-toque encima, un único pico reciente demasiado cercano
-    #    (< 1.85x suelo mínimo de SL) es continuación hacia nuevos máximos (cielo abierto), no una pared doble de rechazo.
-    sr_info = (tech_eval or {}).get("support_resistance") or {}
-    nearest_res_zone = sr_info.get("nearest_resistance")
-    dow_dir_now = str(((tech_eval or {}).get("dow_trend") or {}).get("trend_direction", "UNKNOWN"))
-    min_viable_room = (
-        float(params.get("min_sl_atr_multiplier", 0.85))
-        * float(daily["atr_14"])
-        * float(params.get("min_reward_risk_ratio", 1.80))
-        + float(params.get("swing_tp_resistance_buffer_atr", 0.20)) * float(daily["atr_14"])
-    )
-
-    if (tech_eval or {}).get("pattern_status") == "CONFIRMED":
-        swing_high_ref = None
-    elif (
+    # Selección estricta e inquebrantable de techo estructural para acotar el Take Profit:
+    # JAMÁS ignorar una resistencia superior probada ni el máximo de 6 meses / 52 semanas.
+    # Si el techo real está demasiado cerca para lograr >= 1.80R, calculate_bracket_levels recortará
+    # el TP debajo del techo y evaluate_risk_math rechazará la entrada automáticamente.
+    ceiling_candidates: list[float] = []
+    if (
         nearest_res_zone
-        and int(nearest_res_zone.get("touches", 0)) >= 2
-        and nearest_res_zone.get("unbroken_ceiling", True)
-        and float(nearest_res_zone["price"]) > entry_px * 1.008
+        and nearest_res_zone.get("acts_as_ceiling", int(nearest_res_zone.get("touches", 0)) >= 2)
+        and float(nearest_res_zone["price"]) > entry_px * 1.002
     ):
-        res_px = float(nearest_res_zone["price"])
-        swing_high_ref = min(float(raw_swing_high), res_px) if raw_swing_high else res_px
-    elif (
-        dow_dir_now == "UPTREND"
-        and raw_swing_high
-        and (float(raw_swing_high) - entry_px) < min_viable_room
-    ):
-        # Continuación en tendencia alcista cerca de máximos de 6 meses sin resistencia multi-toque encima
-        swing_high_ref = None
-    else:
-        swing_high_ref = raw_swing_high
+        ceiling_candidates.append(float(nearest_res_zone["price"]))
+    if raw_swing_high and float(raw_swing_high) > entry_px * 1.002:
+        ceiling_candidates.append(float(raw_swing_high))
+    if high_52w and float(high_52w) > entry_px * 1.002:
+        ceiling_candidates.append(float(high_52w))
+
+    swing_high_ref: Optional[float] = min(ceiling_candidates) if ceiling_candidates else None
 
     brackets = trigger_agent.calculate_bracket_levels(
         entry_price=entry_px,
@@ -590,16 +597,17 @@ def analyze_single_ticker_df(
     take_profit = brackets["take_profit_price"]
 
     # Si la entrada viene de figura chartista confirmada, respetar el nivel de invalidación estructural
-    # siempre que quede dentro de un riesgo razonable, y acotar TP con el objetivo proyectado si es más conservador
+    # dentro de un riesgo razonable, y SOLO recortar (min, jamás inflar con max) el TP si el objetivo
+    # proyectado es MÁS CONSERVADOR que el TP acotado por resistencia/máximo anual.
     pattern_locked_levels = False
     if best_pattern and tech_eval.get("pattern_status") == "CONFIRMED":
         pat_inv = float(best_pattern.get("invalidation_price") or 0.0)
-        if 0 < pat_inv < entry_px and ((entry_px - pat_inv) / entry_px) <= float(params.get("max_sl_price_pct", 0.08)):
+        if 0 < pat_inv < entry_px and ((entry_px - pat_inv) / entry_px) <= float(params.get("max_sl_price_pct", 0.06)):
             stop_loss = max(stop_loss, round(pat_inv, 2))
             pattern_locked_levels = True
         pat_target = float(best_pattern.get("projected_target") or 0.0)
-        if pat_target > entry_px:
-            take_profit = round(min(max(take_profit, pat_target), entry_px * (1.0 + float(params.get("max_single_swing_gain_pct", 0.25)))), 2)
+        if pat_target > entry_px and pat_target < take_profit:
+            take_profit = round(pat_target, 2)
             pattern_locked_levels = True
 
     snapshot = {
@@ -2084,11 +2092,44 @@ class AutonomousScannerWorker:
                     self.notified_opportunity_ids.add(opp["opportunity_id"])
                     new_for_webhook.append(opp)
 
-            # Retener en active_opportunities (solo MANUAL) las señales vivas del bus con TTL activo.
-            # Nunca se reenvían al webhook y se descartan si el ticker ya tiene posición abierta.
+            # Purgar de active_opportunities y del bus persistente cualquier señal previa cuyo setup
+            # haya quedado invalidado en el barrido actual (techo cercano / R:R < mínimo / sobrecompra / REJECT).
+            fresh_found_syms = {str(o["ticker"]).upper() for o in found_list}
+            snap_by_sym = {str(s["ticker"]).upper(): s for s in (snapshots or []) if s.get("ticker")}
+            min_rr_keep = float(params_pass.get("min_reward_risk_ratio", 1.80))
+
+            def _is_snapshot_invalidated(sn: Optional[dict[str, Any]]) -> bool:
+                if not sn:
+                    return False
+                ta_s = sn.get("technical_analysis") or {}
+                sr_s = ta_s.get("support_resistance") or {}
+                px_s = float(sn.get("price") or 0.0)
+                sl_s = float(sn.get("provisional_stop_loss") or 0.0)
+                tp_s = float(sn.get("provisional_take_profit") or 0.0)
+                rr_s = ((tp_s - px_s) / max(0.01, px_s - sl_s)) if (px_s > sl_s and tp_s > px_s) else 0.0
+                return bool(
+                    sn.get("falling_knife")
+                    or ta_s.get("verdict") == "REJECT"
+                    or sr_s.get("under_immediate_resistance")
+                    or rr_s < min_rr_keep
+                    or float(sn.get("rsi_2") or 50.0) > 80.0
+                    or float(sn.get("stoch_k") or 50.0) > 82.0
+                )
+
+            for stale_tk in list(self.active_opportunities.keys()):
+                if stale_tk.upper() not in fresh_found_syms and _is_snapshot_invalidated(snap_by_sym.get(stale_tk.upper())):
+                    self.active_opportunities.pop(stale_tk, None)
+                    zero_loss_signal_bus.dismiss_signal(stale_tk)
+
+            # Retener en active_opportunities (solo MANUAL) las señales vivas del bus con TTL activo
+            # ÚNICAMENTE si el barrido actual no las ha invalidado estructuralmente.
             if self.execution_mode != "FULL_AUTO":
                 for active_sig in zero_loss_signal_bus.get_active_signals():
                     sig_tk = active_sig["ticker"]
+                    if sig_tk.upper() not in fresh_found_syms and _is_snapshot_invalidated(snap_by_sym.get(sig_tk.upper())):
+                        zero_loss_signal_bus.dismiss_signal(sig_tk)
+                        self.active_opportunities.pop(sig_tk, None)
+                        continue
                     if sig_tk in self.active_opportunities:
                         continue
                     if await asyncio.to_thread(self._has_open_exposure_in_ticker, sig_tk):
@@ -3794,21 +3835,40 @@ async def get_market_candles(
     return payload
 
 
+def _is_trade_in_closed_epoch(trade: dict[str, Any]) -> bool:
+    """Filtra operaciones cerradas mostradas en la app desde el último ajuste (sin alterar el ledger ni el equity virtual)."""
+    epoch_raw = audit_agent.strategy_params.get("closed_trades_epoch_start")
+    if not epoch_raw:
+        return True
+    epoch_dt = _parse_iso_utc(epoch_raw)
+    if epoch_dt is None:
+        return True
+    trade_dt = _parse_iso_utc(trade.get("opened_at") or trade.get("closed_at"))
+    if trade_dt is None:
+        return False
+    return trade_dt >= epoch_dt
+
+
 def compute_performance_metrics() -> dict[str, Any]:
     """Win rate, profit factor, R:R medio y curva de equidad a partir de operaciones cerradas reales."""
     trades_snap = audit_agent.get_trades_snapshot()
-    closed = [
+    all_closed = [
         t for t in trades_snap
         if t.get("lifecycle", {}).get("realized_pnl_usd") is not None
     ]
+    closed = [t for t in all_closed if _is_trade_in_closed_epoch(t)]
+    pre_epoch_closed = [t for t in all_closed if not _is_trade_in_closed_epoch(t)]
     closed.sort(key=lambda t: t.get("closed_at") or t.get("opened_at") or "")
     pnls = [float(t["lifecycle"]["realized_pnl_usd"]) for t in closed]
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p < 0]
     gross_win, gross_loss = sum(wins), abs(sum(losses))
     base = float(audit_agent.strategy_params.get("virtual_portfolio_base") or scanner_worker.portfolio_value)
-    curve = [{"timestamp": None, "equity": round(base, 2)}]
-    running = base
+    epoch_start_base = round(
+        base + sum(float(t["lifecycle"]["realized_pnl_usd"]) for t in pre_epoch_closed), 2
+    )
+    curve = [{"timestamp": None, "equity": epoch_start_base}]
+    running = epoch_start_base
     for t, p in zip(closed, pnls):
         running += p
         curve.append({"timestamp": t.get("closed_at"), "equity": round(running, 2)})
@@ -3834,6 +3894,8 @@ def closed_trades_view() -> list[dict[str, Any]]:
     for t in trades_snap:
         lc = t.get("lifecycle", {})
         if lc.get("realized_pnl_usd") is None:
+            continue
+        if not _is_trade_in_closed_epoch(t):
             continue
         duration = None
         try:

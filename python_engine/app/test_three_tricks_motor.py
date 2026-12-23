@@ -464,17 +464,60 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(spgi_fast_bounce["action_type"], "CLOSE_IMMEDIATELY")
         self.assertEqual(spgi_fast_bounce["regime_code"], "PROFIT_LOCK_MARKET_CLOSE")
 
-        # D) Ventana EOD NY (15:50 ET): RSI(2)_1D >= 75 y PnL neto > $4 -> RSI2_OVERBOUGHT_EXIT
+        # D1) Sobrecompra RSI(2) con R bajo (< 0.80R): NO cierra a mercado, activa escudo SL (RSI2_PROFIT_SHIELD)
+        rsi_shield_eod = evaluate_position_guardian(
+            symbol="AAPL",
+            qty=5,
+            entry_price=150.0,
+            current_price=151.90,
+            current_sl=144.60,
+            current_tp=160.80,
+            peak_price=152.00,
+            initial_risk_per_share=5.40,
+            unrealized_pl=9.50,
+            clv_daily=0.85,
+            intraday_sig={},
+            params=self.params,
+            now_utc=eod_utc,
+            rsi2_daily=78.5,
+            days_held=2.0,
+        )
+        self.assertEqual(rsi_shield_eod["action_type"], "ADJUST_SL")
+        self.assertEqual(rsi_shield_eod["regime_code"], "RSI2_PROFIT_SHIELD")
+        self.assertGreaterEqual(rsi_shield_eod["recommended_sl"], 150.40)
+        self.assertLess(rsi_shield_eod["recommended_sl"], 151.90)
+
+        rsi_shield_intraday = evaluate_position_guardian(
+            symbol="AAPL",
+            qty=5,
+            entry_price=150.0,
+            current_price=151.90,
+            current_sl=144.60,
+            current_tp=160.80,
+            peak_price=152.00,
+            initial_risk_per_share=5.40,
+            unrealized_pl=9.50,
+            clv_daily=0.60,
+            intraday_sig={"below_vwap": True},
+            params=self.params,
+            now_utc=midday_utc,
+            rsi2_daily=88.0,
+            days_held=2.0,
+        )
+        self.assertEqual(rsi_shield_intraday["action_type"], "ADJUST_SL")
+        self.assertEqual(rsi_shield_intraday["regime_code"], "RSI2_PROFIT_SHIELD")
+
+        # D2) Ventana EOD NY (15:50 ET): RSI(2)_1D >= 75, neto > $4 y R >= 0.80R -> RSI2_OVERBOUGHT_EXIT
         rsi_exit = evaluate_position_guardian(
             symbol="AAPL",
             qty=5,
             entry_price=150.0,
-            current_price=154.00,
+            current_price=154.60,
             current_sl=144.60,
             current_tp=160.80,
-            peak_price=154.20,
+            peak_price=154.80,
             initial_risk_per_share=5.40,
-            unrealized_pl=20.0,
+            unrealized_pl=23.0,
             clv_daily=0.85,
             intraday_sig={},
             params=self.params,
@@ -543,6 +586,8 @@ class TestThreeTricksMotor(unittest.TestCase):
         self.assertEqual(data["tp_progress_stage2_trail_pct"], 0.7)
         self.assertEqual(data["tp_progress_stage3_lock_pct"], 0.85)
         self.assertTrue(data["auto_adapt_positions"])
+        self.assertEqual(data["swing_rsi2_min_r"], 0.8)
+        self.assertEqual(data["closed_trades_epoch_start"], "2026-12-21T00:00:00+00:00")
         self.assertEqual(len(data["clusters"]), 17)
 
     def test_9_alpaca_intraday_batch_uses_iex_and_fallback(self):
@@ -1503,6 +1548,279 @@ class TestThreeTricksMotor(unittest.TestCase):
 
             self.assertNotIn("AAPL", main_mod.scanner_worker.active_opportunities)
             reconcile_mock.assert_called_once_with(fake_orders["orders"])
+
+    def test_18_end_to_end_blocks_near_annual_high_and_never_invents_absurd_tp(self):
+        """
+        Regresión integral end-to-end sobre `analyze_single_ticker_df` y `trigger_agent`:
+        1. Si el precio está pegado bajo resistencia / máximo anual (ej. $228.25 o $231.00 bajo $231.86),
+           `calculate_bracket_levels` JAMÁS salta por encima del techo a $277.81: acota el TP <= $231.86
+           y `calculate_position_sizing` rechaza la operación por R:R < 1.80.
+        2. `analyze_single_ticker_df` sobre una curva tipo OKTA (máximo anual ~232, entrada potencial 228.25)
+           devuelve `opportunity is None` (`signal_triggered == False`) y un `provisional_take_profit`
+           estrictamente acotado por debajo del máximo anual.
+        """
+        import importlib
+        import sys
+        import types
+        from unittest.mock import patch
+        from audit_agent import audit_agent
+        from trigger_agent import trigger_agent
+
+        params = dict(audit_agent.strategy_params)
+        params["cap_tp_at_swing_high_in_uptrend"] = True
+        params["min_reward_risk_ratio"] = 1.80
+
+        # 1. Incluso pegado a $0.86 de la resistencia ($231.00 vs $231.86 con ATR=14.86), el TP jamás supera el techo
+        brk_tight = trigger_agent.calculate_bracket_levels(
+            entry_price=231.00,
+            atr_14=14.86,
+            strategy_params=params,
+            recent_swing_high=231.86,
+        )
+        self.assertTrue(brk_tight["tp_trimmed_by_resistance"])
+        self.assertLessEqual(brk_tight["take_profit_price"], 231.86)
+        sizing_tight = trigger_agent.calculate_position_sizing(
+            5000.0,
+            231.00,
+            brk_tight["stop_loss_price"],
+            brk_tight["take_profit_price"],
+            params,
+        )
+        self.assertFalse(sizing_tight["viable"])
+
+        # 2. En $228.25 con techo $231.86 y ATR=14.86 -> TP recortado a ~$228.89 y rechazado por R:R < 1.80
+        brk_okta = trigger_agent.calculate_bracket_levels(
+            entry_price=228.25,
+            atr_14=14.86,
+            strategy_params=params,
+            recent_swing_high=231.86,
+        )
+        self.assertLessEqual(brk_okta["take_profit_price"], 231.86)
+        sizing_okta = trigger_agent.calculate_position_sizing(
+            5000.0,
+            228.25,
+            brk_okta["stop_loss_price"],
+            brk_okta["take_profit_price"],
+            params,
+        )
+        self.assertFalse(sizing_okta["viable"])
+
+        # 3. End-to-end `analyze_single_ticker_df` sin mocks sobre una serie real de 210 sesiones con techo anual en ~232
+        waypoints = [
+            (0, 130.0),
+            (50, 155.0),
+            (95, 195.0),
+            (125, 232.0),  # Techo anual #1
+            (140, 196.0),
+            (155, 231.8),  # Techo anual #2
+            (168, 190.5),
+            (176, 218.0),
+            (186, 167.0),
+            (195, 218.4),
+            (202, 190.0),
+            (208, 217.5),
+            (210, 228.25),
+        ]
+        closes = np.zeros(211, dtype=float)
+        for (i0, p0), (i1, p1) in zip(waypoints[:-1], waypoints[1:]):
+            closes[i0 : i1 + 1] = np.linspace(p0, p1, i1 - i0 + 1)
+        opens = np.roll(closes, 1)
+        opens[0] = closes[0]
+        highs = np.maximum(opens, closes) * 1.006
+        lows = np.minimum(opens, closes) * 0.994
+        vols = np.full(211, 1_000_000.0)
+        vols[-1] = 1_800_000.0
+        df_1d = pd.DataFrame(
+            {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols},
+            index=pd.date_range("2026-01-01", periods=211, freq="1D", tz="UTC"),
+        )
+
+        stub_mods: dict[str, types.ModuleType] = {}
+        if "fastapi" not in sys.modules:
+            try:
+                import fastapi  # noqa: F401
+            except ImportError:
+                fake_fa = types.ModuleType("fastapi")
+                class _FakeFastAPI:
+                    def __init__(self, *a, **kw): pass
+                    def add_middleware(self, *a, **kw): pass
+                    def _dec(self, *a, **kw): return lambda fn: fn
+                    get = post = put = delete = websocket = _dec
+                fake_fa.FastAPI = _FakeFastAPI
+                fake_fa.HTTPException = Exception
+                fake_fa.Query = lambda default=None, **kw: default
+                fake_fa.WebSocket = object
+                fake_fa.WebSocketDisconnect = Exception
+                fake_cors = types.ModuleType("fastapi.middleware.cors")
+                fake_cors.CORSMiddleware = object
+                fake_resp = types.ModuleType("fastapi.responses")
+                fake_resp.JSONResponse = lambda **kw: kw
+                stub_mods.update({
+                    "fastapi": fake_fa,
+                    "fastapi.middleware": types.ModuleType("fastapi.middleware"),
+                    "fastapi.middleware.cors": fake_cors,
+                    "fastapi.responses": fake_resp,
+                })
+        if "ta" not in sys.modules:
+            try:
+                import ta  # noqa: F401
+            except ImportError:
+                stub_mods["ta"] = types.ModuleType("ta")
+                m_mom = types.ModuleType("ta.momentum")
+                m_mom.RSIIndicator = m_mom.StochasticOscillator = object
+                m_tr = types.ModuleType("ta.trend")
+                m_tr.ADXIndicator = m_tr.EMAIndicator = m_tr.SMAIndicator = object
+                m_vol = types.ModuleType("ta.volatility")
+                m_vol.AverageTrueRange = object
+                stub_mods.update({"ta.momentum": m_mom, "ta.trend": m_tr, "ta.volatility": m_vol})
+
+        with patch.dict(sys.modules, stub_mods):
+            main_mod = importlib.import_module("main")
+            with patch.object(main_mod, "fetch_intraday_bars_batch", return_value={}):
+                opp, snap = main_mod.analyze_single_ticker_df("OKTA", df_1d, 5000.0)
+
+        self.assertIsNone(opp, f"OKTA en $228.25 bajo techo anual $232 jamás debe disparar compra: {opp}")
+        self.assertFalse(snap["signal_triggered"])
+        self.assertLessEqual(
+            snap["provisional_take_profit"],
+            float(df_1d["High"].max()),
+            f"TP provisional ({snap['provisional_take_profit']}) jamás debe superar el máximo anual ({df_1d['High'].max():.2f})",
+        )
+
+    def test_closed_trades_epoch_filter_hides_legacy_without_deleting_ledger(self):
+        import importlib
+        import sys
+        import types
+        from unittest.mock import patch
+
+        stub_mods: dict[str, Any] = {}
+        if "fastapi" not in sys.modules:
+            try:
+                import fastapi  # noqa: F401
+            except ImportError:
+                fake_fa = types.ModuleType("fastapi")
+                class _FakeFastAPI:
+                    def __init__(self, *a, **kw): pass
+                    def add_middleware(self, *a, **kw): pass
+                    def _dec(self, *a, **kw): return lambda fn: fn
+                    get = post = put = delete = websocket = _dec
+                fake_fa.FastAPI = _FakeFastAPI
+                fake_fa.HTTPException = Exception
+                fake_fa.Query = lambda default=None, **kw: default
+                fake_fa.WebSocket = object
+                fake_fa.WebSocketDisconnect = Exception
+                fake_cors = types.ModuleType("fastapi.middleware.cors")
+                fake_cors.CORSMiddleware = object
+                fake_resp = types.ModuleType("fastapi.responses")
+                fake_resp.JSONResponse = lambda **kw: kw
+                stub_mods.update({
+                    "fastapi": fake_fa,
+                    "fastapi.middleware": types.ModuleType("fastapi.middleware"),
+                    "fastapi.middleware.cors": fake_cors,
+                    "fastapi.responses": fake_resp,
+                })
+        if "ta" not in sys.modules:
+            try:
+                import ta  # noqa: F401
+            except ImportError:
+                stub_mods["ta"] = types.ModuleType("ta")
+                m_mom = types.ModuleType("ta.momentum")
+                m_mom.RSIIndicator = m_mom.StochasticOscillator = object
+                m_tr = types.ModuleType("ta.trend")
+                m_tr.ADXIndicator = m_tr.EMAIndicator = m_tr.SMAIndicator = object
+                m_vol = types.ModuleType("ta.volatility")
+                m_vol.AverageTrueRange = object
+                stub_mods.update({"ta.momentum": m_mom, "ta.trend": m_tr, "ta.volatility": m_vol})
+
+        fake_trades = [
+            {
+                "trade_id": "trd-legacy-spgi",
+                "ticker": "SPGI",
+                "opened_at": "2026-11-17T15:30:19+00:00",
+                "closed_at": "2026-12-16T14:32:34+00:00",
+                "execution_mode": "FULL_AUTO",
+                "risk_and_sizing": {"shares": 1},
+                "technical_context_at_entry": {"entry_reference_price": 460.65},
+                "lifecycle": {
+                    "state": "CLOSED",
+                    "filled_avg_price": 460.65,
+                    "exit_price": 435.64,
+                    "exit_reason": "STOP_LOSS_OCO_HIT",
+                    "realized_pnl_usd": -25.01,
+                    "realized_pnl_pct": -5.43,
+                    "r_multiple_achieved": -1.09,
+                },
+            },
+            {
+                "trade_id": "trd-post-amzn",
+                "ticker": "AMZN",
+                "opened_at": "2026-12-21T14:45:40+00:00",
+                "closed_at": "2026-12-22T17:05:38+00:00",
+                "execution_mode": "FULL_AUTO",
+                "risk_and_sizing": {"shares": 3},
+                "technical_context_at_entry": {"entry_reference_price": 267.66},
+                "lifecycle": {
+                    "state": "CLOSED",
+                    "filled_avg_price": 268.00,
+                    "exit_price": 270.81,
+                    "exit_reason": "RSI2_OVERBOUGHT_EXIT",
+                    "realized_pnl_usd": 8.43,
+                    "realized_pnl_pct": 1.05,
+                    "r_multiple_achieved": 0.23,
+                },
+            },
+            {
+                "trade_id": "trd-post-ups",
+                "ticker": "UPS",
+                "opened_at": "2026-12-21T16:30:12+00:00",
+                "closed_at": "2026-12-21T20:33:20+00:00",
+                "execution_mode": "FULL_AUTO",
+                "risk_and_sizing": {"shares": 10},
+                "technical_context_at_entry": {"entry_reference_price": 111.28},
+                "lifecycle": {
+                    "state": "CLOSED",
+                    "filled_avg_price": 111.38,
+                    "exit_price": 112.006,
+                    "exit_reason": "RSI2_OVERBOUGHT_EXIT",
+                    "realized_pnl_usd": 6.26,
+                    "realized_pnl_pct": 0.56,
+                    "r_multiple_achieved": 0.16,
+                },
+            },
+            {
+                "trade_id": "trd-post-ftnt",
+                "ticker": "FTNT",
+                "opened_at": "2026-12-21T14:45:37+00:00",
+                "closed_at": "2026-12-21T18:03:07+00:00",
+                "execution_mode": "FULL_AUTO",
+                "risk_and_sizing": {"shares": 4},
+                "technical_context_at_entry": {"entry_reference_price": 193.75},
+                "lifecycle": {
+                    "state": "CLOSED",
+                    "filled_avg_price": 192.92,
+                    "exit_price": 194.60,
+                    "exit_reason": "RSI2_OVERBOUGHT_EXIT",
+                    "realized_pnl_usd": 6.72,
+                    "realized_pnl_pct": 0.87,
+                    "r_multiple_achieved": 0.14,
+                },
+            },
+        ]
+
+        with patch.dict(sys.modules, stub_mods):
+            main_mod = importlib.import_module("main")
+            with patch.object(main_mod.audit_agent, "get_trades_snapshot", return_value=fake_trades), patch.dict(
+                main_mod.audit_agent.strategy_params,
+                {"closed_trades_epoch_start": "2026-12-21T00:00:00+00:00", "virtual_portfolio_base": 5000.0},
+                clear=False,
+            ):
+                ct = main_mod.closed_trades_view()
+                pm = main_mod.compute_performance_metrics()
+
+        self.assertEqual([t["ticker"] for t in ct], ["AMZN", "UPS", "FTNT"])
+        self.assertEqual(pm["total_closed_trades"], 3)
+        self.assertEqual(pm["net_realized_pnl_usd"], 21.41)
+        self.assertEqual(pm["equity_curve"][0]["equity"], 4974.99)
 
 
 if __name__ == "__main__":

@@ -214,6 +214,7 @@ def run_full_auto_backtest(
     be_cushion_usd = float(params.get("breakeven_net_cushion_usd", 3.0))
     rsi2_exit_thresh = float(params.get("rsi2_exit_overbought", 75.0))
     swing_min_net_usd = float(params.get("swing_rsi2_min_net_profit_usd", 4.0))
+    swing_rsi2_min_r = float(params.get("swing_rsi2_min_r", 0.80))
     max_hold_days = int(params.get("max_hold_days", 12))
     macro_gatekeeper_enabled = bool(params.get("macro_regime_gatekeeper_enabled", True))
     spy_thresh = float(params.get("macro_index_threshold_drop_pct", -2.20))
@@ -275,13 +276,27 @@ def run_full_auto_backtest(
                     pos["stop_loss"] = max(pos["stop_loss"], be_plus)
 
                 net_close_pnl = ((close_p - entry_p) * shares) - (commission_per_order * 2.0)
-                if float(row.get("rsi_2", 50.0)) >= rsi2_exit_thresh and net_close_pnl > swing_min_net_usd:
+                curr_close_r = (close_p - entry_p) / max(0.01, risk_dist)
+                rsi2_overbought = float(row.get("rsi_2", 50.0)) >= rsi2_exit_thresh and net_close_pnl > swing_min_net_usd
+                if rsi2_overbought and curr_close_r >= swing_rsi2_min_r:
                     exit_price = close_p
                     exit_reason = "RSI2_OVERBOUGHT_EXIT"
                 elif pos["bars_held"] >= max_hold_days:
                     exit_price = close_p
                     exit_reason = "TIME_EXIT_12D"
                 else:
+                    if rsi2_overbought:
+                        true_be = round(entry_p + ((commission_per_order * 2.0) / max(1, shares)), 2)
+                        gain_ps = max(0.0, close_p - entry_p)
+                        breathing_buf = max(0.05, round(0.30 * gain_ps, 2))
+                        desired_sl = max(be_plus, round(entry_p + stage2_lock_pct * gain_ps, 2))
+                        shield_sl = round(max(true_be, min(desired_sl, close_p - breathing_buf)), 2)
+                        if shield_sl <= round(close_p - 0.04, 2):
+                            pos["stage"] = max(pos["stage"], 1)
+                            pos["stop_loss"] = max(pos["stop_loss"], shield_sl)
+                        elif true_be <= round(close_p - 0.04, 2):
+                            pos["stage"] = max(pos["stage"], 1)
+                            pos["stop_loss"] = max(pos["stop_loss"], true_be)
                     pos["bars_held"] += 1
                     pos["current_price"] = close_p
                     continue
